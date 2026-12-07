@@ -6,6 +6,7 @@ A Switch 2 homebrew app for kaiHEN that downgrades installed games to version 1.
 
 - **Downgrade to 1.0.0:** saves the installed update to your SD card, removes it, and lets the game start on 1.0.0 without the "update required" prompt.
 - **Restore an update:** reinstalls a saved update from your SD card.
+- **Install an update from your PC:** installs an update `.nsp` file, or its unzipped folder, copied to the SD card.
 - **Let this version start:** clears the "update required" prompt for a game that was already downgraded some other way.
 - **Hide the update notice:** stops the "A new update is available" message when a downgraded game starts, by editing Nintendo's version list on the console. Offered right after a downgrade.
 
@@ -39,6 +40,13 @@ A Switch 2 homebrew app for kaiHEN that downgrades installed games to version 1.
 3. To go back to the update later, open the same game and choose **Restore update**.
 
 The game kaiHEN is running through can't be changed while it's in use. To change that game, start kaiHEN from a different one.
+
+## Install an update from your PC
+
+1. Copy the update's `.nsp` file to `sdmc:/VersionForge/updates/` on your SD card. An unzipped update works too: copy the whole folder (the one holding the `.nca`, `.cnmt.nca`, `.tik` and `.cert` files) into `sdmc:/VersionForge/updates/`.
+2. Open VersionForge, pick the game and choose **Install update from SD card**.
+
+The game's row shows **Update files** when VersionForge has found one. `.nsz` files don't work; use the `.nsp`. The file on the SD card is kept, so delete it once the update is installed.
 
 ## Good to know
 

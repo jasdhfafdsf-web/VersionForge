@@ -1,6 +1,7 @@
 #pragma once
 
 #include <switch.h>
+#include "update_files.h"
 
 #define APP_DATA_PATH    "sdmc:/VersionForge"
 #define BACKUP_BASE_PATH APP_DATA_PATH "/backups"
@@ -30,9 +31,20 @@ static inline u64 patch_id_for(u64 application_id) {
 // Labels the progress bars use; main.c finishes the same step lines with ui_step_done.
 #define BACKUP_STEP_LABEL  "Saving the update to your SD card"
 #define RESTORE_STEP_LABEL "Reinstalling the update"
+#define INSTALL_STEP_LABEL "Installing the update"
 
 // Returned by content_restore_update when the target storage is too full.
 #define CONTENT_RC_NO_SPACE MAKERESULT(Module_Libnx, 4000)
+// Returned by content_install_update.
+#define CONTENT_RC_WRONG_GAME    MAKERESULT(Module_Libnx, 4001)  // not an update for this game
+#define CONTENT_RC_MISSING_FILE  MAKERESULT(Module_Libnx, 4002)  // a file the update lists is absent
+
+typedef struct {
+    UpdateEntry entry;        // the installed update; entry.storage is set even on failure
+    char missing[64];         // with CONTENT_RC_MISSING_FILE: the file that's absent
+    bool ticket_failed;       // the console refused the update's ticket; nothing was installed
+    bool ticket_unchecked;    // the ticket service couldn't be reached, so the ticket wasn't checked
+} InstallResult;
 
 // "3.0.3", or "update 7" when the update's own version string is unknown.
 void format_version(const UpdateEntry *e, char *out, size_t out_size);
@@ -59,6 +71,8 @@ Result content_backup_update(u64 application_id, const UpdateEntry *entry);
 Result content_delete_update(u64 application_id, const UpdateEntry *entry);
 Result content_restore_update(u64 application_id, const UpdateEntry *backup);
 Result content_list_backups(u64 application_id, UpdateList *out);
+// Installs an update copied from a PC (.nsp file or unzipped folder), ticket included.
+Result content_install_update(u64 application_id, const UpdateSource *src, InstallResult *res);
 
 // Moves backups from OLD_BACKUP_BASE_PATH to BACKUP_BASE_PATH. Returns how many folders moved.
 int content_migrate_backups(void);

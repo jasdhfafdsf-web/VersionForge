@@ -7,6 +7,7 @@
 #include "app_list.h"
 #include "content.h"
 #include "version_list.h"
+#include "update_files.h"
 
 #define NACP_COMPRESSED_LANG_COUNT 32
 
@@ -173,6 +174,9 @@ static void load_entry(AppEntry *e, NsApplicationControlData *ctrl, NacpStruct *
     static UpdateList backups;
     content_list_backups(id, &backups);
     e->backup_count = backups.count;
+
+    const UpdateSource *sources[MAX_UPDATE_SOURCES];
+    e->update_file_count = update_files_for(id, sources, MAX_UPDATE_SOURCES);
 
     // Backups made before names were saved: store it now, while it can still be read.
     if (e->name_found && e->backup_count > 0 && !content_has_saved_name(id))

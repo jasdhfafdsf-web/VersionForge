@@ -8,6 +8,7 @@
 #include "blacklist.h"
 #include "launch_check.h"
 #include "version_list.h"
+#include "update_files.h"
 
 #define FIX_STEP_LABEL "Allowing this version to start"
 #define HIDE_STEP_LABEL "Updating the version list"
@@ -314,6 +315,76 @@ static void do_restore(AppEntry *app) {
     ui_wait_ok();
 }
 
+static void do_install(AppEntry *app) {
+    if (refuse_host_game(app)) return;
+
+    const UpdateSource *sources[MAX_UPDATE_SOURCES];
+    int count = update_files_for(app->application_id, sources, MAX_UPDATE_SOURCES);
+    if (count == 0) return;
+
+    int idx = 0;
+    if (count > 1) {
+        const char *items[MAX_UPDATE_SOURCES];
+        for (int i = 0; i < count; i++) items[i] = sources[i]->label;
+        Menu m = {
+            .title = app->name, .items = items, .count = count,
+            .info = text_info, .ctx = (void *)"Which update should be installed?",
+            .hints = BTN_A " Select      " BTN_B " Cancel",
+        };
+        if (menu_run(&m) != HidNpadButton_A) return;
+        idx = m.sel;
+    }
+    const UpdateSource *src = sources[idx];
+
+    ui_screen(app->name);
+    heading("Install this update?");
+    ui_set_tabs(UI_TABS_LABEL);
+    ui_printf("%s\t%s\n", src->is_nsp ? "File" : "Folder", src->label);
+    ui_set_tabs(NULL);
+    ui_printf("\n");
+    ui_text("The update is installed from your SD card, like a normal update.");
+    ui_text("The copy on your SD card is kept. You can delete it afterwards.");
+    if (!ui_confirm("Install", "Cancel")) return;
+
+    ui_screen(app->name);
+    heading("Installing the update");
+    ui_footer(COLOR_MUTED "Please don't close VersionForge or turn off the console.", NULL);
+
+    static InstallResult res;
+    ui_step_start(INSTALL_STEP_LABEL);
+    Result rc = content_install_update(app->application_id, src, &res);
+    ui_step_done(INSTALL_STEP_LABEL, R_SUCCEEDED(rc));
+    app_entry_refresh(app);
+
+    ui_printf("\n");
+    if (rc == CONTENT_RC_NO_SPACE) {
+        ui_error("There isn't enough free space to install the update.");
+        ui_printf("Free up space in %s and try again.\n", storage_name(res.entry.storage));
+    } else if (rc == CONTENT_RC_WRONG_GAME) {
+        ui_error("This isn't an update for this game, so nothing was installed.");
+    } else if (rc == CONTENT_RC_MISSING_FILE) {
+        ui_error("A file of the update is missing:");
+        ui_printf("%s\n", res.missing);
+        ui_text("Copy the update's whole folder or .nsp file again. .nsz files don't work.");
+    } else if (res.ticket_failed) {
+        ui_error("The console didn't accept the update's ticket (.tik file).");
+        ui_text("Nothing was installed.");
+        ui_error_code(rc);
+    } else if (R_FAILED(rc)) {
+        ui_error("The update couldn't be installed.");
+        ui_error_code(rc);
+    } else {
+        char ver[32];
+        format_version(&res.entry, ver, sizeof(ver));
+        ui_printf(COLOR_GREEN "Done! The game is on version %s now." COLOR_RESET "\n", ver);
+        if (res.ticket_unchecked) {
+            ui_warn("VersionForge couldn't check the update's ticket.");
+            ui_text("If the game shows an error when it starts, downgrade it here again.");
+        }
+    }
+    ui_wait_ok();
+}
+
 static void do_launch_fix(AppEntry *app) {
     ui_screen(app->name);
     heading("Let this version start");
@@ -532,6 +603,8 @@ static void game_info(void *ctx) {
     }
     if (a->backup_count > 0)
         ui_printf("Saved updates\t%d on your SD card\n", a->backup_count);
+    if (a->update_file_count > 0 && !a->has_update)
+        ui_printf("Update files\t%d from your PC\n", a->update_file_count);
     ui_set_tabs(NULL);
     ui_printf("\n");
 
@@ -544,20 +617,22 @@ static void game_info(void *ctx) {
     } else if (blacklisted_original) {
         explain_blacklist(&a->blacklist);
         ui_printf("\n");
-    } else if (!a->has_update && a->backup_count == 0) {
+    } else if (!a->has_update && a->backup_count == 0 && a->update_file_count == 0) {
         ui_note("No update is installed, so there's nothing to downgrade.");
+        ui_note("To install an update from your PC, copy its .nsp file or unzipped");
+        ui_note("folder to " UPDATE_FILES_PATH "/ and open VersionForge again.");
         ui_printf("\n");
     }
 }
 
-enum { ACT_DOWNGRADE, ACT_RESTORE, ACT_FIX, ACT_HIDE_NOTICE, ACT_DETAILS };
+enum { ACT_DOWNGRADE, ACT_RESTORE, ACT_INSTALL, ACT_FIX, ACT_HIDE_NOTICE, ACT_DETAILS };
 
 static void show_game(AppEntry *app) {
     int sel = 0;
 
     while (appletMainLoop()) {
-        const char *items[5];
-        int actions[5];
+        const char *items[6];
+        int actions[6];
         int count = 0;
         static char restore_label[64];
 
@@ -573,6 +648,10 @@ static void show_game(AppEntry *app) {
             else snprintf(restore_label, sizeof(restore_label), "Restore an update");
             items[count] = restore_label;
             actions[count++] = ACT_RESTORE;
+        }
+        if (!app->has_update && app->update_file_count > 0) {
+            items[count] = "Install update from SD card";
+            actions[count++] = ACT_INSTALL;
         }
         if (app_needs_launch_fix(app)) {
             items[count] = "Let this version start";
@@ -596,6 +675,7 @@ static void show_game(AppEntry *app) {
         switch (actions[m.sel]) {
             case ACT_DOWNGRADE: do_downgrade(app); sel = 0; break;
             case ACT_RESTORE: do_restore(app); sel = 0; break;
+            case ACT_INSTALL: do_install(app); sel = 0; break;
             case ACT_FIX: do_launch_fix(app); sel = 0; break;
             case ACT_HIDE_NOTICE: do_hide_notice(app, false); sel = 0; break;
             case ACT_DETAILS: do_details(app); break;
@@ -631,6 +711,7 @@ static void show_about(void) {
     ui_printf("\n");
     ui_set_tabs(UI_TABS_LABEL);
     ui_printf("Saved updates\t" COLOR_MUTED BACKUP_BASE_PATH "/" COLOR_RESET "\n");
+    ui_printf("Updates from a PC\t" COLOR_MUTED UPDATE_FILES_PATH "/" COLOR_RESET "\n");
     ui_set_tabs(NULL);
     ui_printf("\n");
     ui_text("Credits");
@@ -724,6 +805,7 @@ int main(int argc, char *argv[]) {
     }
 
     content_migrate_backups();
+    update_files_scan();
     rc = app_list_get(&g_apps);
     if (R_FAILED(rc) || g_apps.count == 0) {
         ui_screen(NULL);

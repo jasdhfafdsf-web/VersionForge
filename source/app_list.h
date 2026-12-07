@@ -25,6 +25,7 @@ typedef struct {
     u32 installed_version;     // raw version of the installed update, 0 for the base game
     u32 launch_required;       // console's launch-required version (0 if unknown)
     int backup_count;          // complete update backups on the SD card
+    int update_file_count;     // updates copied from a PC into UPDATE_FILES_PATH
     bool content_found;        // game files found in system memory, on the SD card or on a game card
     bool on_game_card;         // the base game is on the inserted game card
     BlacklistEntry blacklist;
