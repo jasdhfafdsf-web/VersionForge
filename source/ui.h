@@ -21,6 +21,8 @@
 #define BTN_Y     "\x02" "Y"
 #define BTN_PLUS  "\x02" "+"
 #define BTN_MINUS "\x02" "-"
+#define BTN_L     "\x02" "L"
+#define BTN_R     "\x02" "R"
 
 // Tab stops in pixels from the left margin, terminated by 0. Applies to lines written after the call.
 extern const int UI_TABS_GAMES[];

@@ -1,7 +1,9 @@
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <switch.h>
 #include "ui.h"
@@ -14,8 +16,17 @@
 
 #define FIX_STEP_LABEL "Allowing this version to start"
 #define HIDE_STEP_LABEL "Updating the version list"
+#define REPORT_PATH    APP_DATA_PATH "/report.txt"
+#define LAST_GAME_PATH APP_DATA_PATH "/last_game.txt"
 
 static AppList g_apps;
+
+// False when the game's name is only its title ID (its real name couldn't be found).
+static bool has_name(const AppEntry *a) {
+    char id[17];
+    snprintf(id, sizeof(id), "%016lX", a->application_id);
+    return strcmp(a->name, id) != 0;
+}
 
 // ---------------------------------------------------------------------------
 // Menus
@@ -474,7 +485,7 @@ static u64 do_install(AppEntry *app, UpdateKind kind) {
     ui_set_tabs(NULL);
     ui_printf("\n");
     ui_printf("The %s is installed from your SD card, like a normal download.\n", what);
-    ui_text("The copy on your SD card is kept. You can delete it afterwards.");
+    ui_text("Afterwards, VersionForge asks whether to delete the copy on your SD card.");
     if (app && kind == UPDATE_KIND_UPDATE && app->has_update) {
         ui_printf("\n");
         ui_printf("Update %s is installed now. If this one is newer, it replaces it.\n",
@@ -575,7 +586,32 @@ static u64 do_install(AppEntry *app, UpdateKind kind) {
                                            : "If it doesn't work, the console is missing its ticket.");
     }
     if (R_SUCCEEDED(rc) && kind == UPDATE_KIND_UPDATE) warn_code_mod(application_id);
-    ui_wait_ok();
+
+    // Once it's on the console, the copy on the SD card is only taking up space.
+    if (R_SUCCEEDED(rc) || rc == CONTENT_RC_ALREADY_INSTALLED) {
+        if (ui_rows_left() < 2) {
+            ui_wait_ok();
+            ui_screen(title);
+        }
+        ui_printf("\n");
+        ui_printf("Delete the %s from your SD card? It's installed, so it isn't needed now.\n",
+            src->is_nsp ? "file" : "folder");
+        if (ui_confirm("Delete", "Keep")) {
+            char where[512];
+            snprintf(where, sizeof(where), "%s", src->path + strlen("sdmc:"));
+            u64 game_id = app ? application_id : res.entry.key.id;
+            bool ok = update_source_delete(src);
+            update_files_scan();
+            for (int i = 0; i < g_apps.count; i++)
+                if (g_apps.entries[i].application_id == game_id) app_entry_refresh(&g_apps.entries[i]);
+            if (!ok)
+                explain(title, "Not all of it could be deleted",
+                    "Delete the rest on a PC: put the SD card in your PC (or connect the\n"
+                    "console over USB) and delete:\n%s", where);
+        }
+    } else {
+        ui_wait_ok();
+    }
     return R_SUCCEEDED(rc) && kind == UPDATE_KIND_GAME ? res.entry.key.id : 0;
 }
 
@@ -626,7 +662,7 @@ static void do_save_dlc(AppEntry *app) {
     int saved = 0, already = 0;
     Result rc = 0;
     for (int i = 0; i < dlc.count && R_SUCCEEDED(rc); i++) {
-        Result one = content_save_dlc(&dlc.entries[i], &done, total);
+        Result one = content_save_dlc(&dlc.entries[i], has_name(app) ? app->name : NULL, &done, total);
         if (one == CONTENT_RC_ALREADY_SAVED) already++;
         else if (R_SUCCEEDED(one)) saved++;
         else rc = one;
@@ -983,6 +1019,273 @@ static void show_game(AppEntry *app) {
 }
 
 // ---------------------------------------------------------------------------
+// On your SD card: everything VersionForge keeps there, what it takes up, and deleting it
+// ---------------------------------------------------------------------------
+
+typedef enum { SD_BACKUP, SD_FILE, SD_SKIPPED } SdKind;
+
+typedef struct {
+    SdKind kind;
+    AppEntry *app;              // the game it belongs to, when it's on the game list
+    const char *game;           // the game's name, or the file name without a game
+    const UpdateSource *src;    // SD_FILE
+    const SkippedFile *skip;    // SD_SKIPPED
+    UpdateEntry backup;         // SD_BACKUP
+    u64 size;
+    bool installed;             // the console has it, so this copy isn't needed to install it
+    bool update_file;           // an update copied from a PC (its version is often unknown)
+    char what[40];
+    char status[40];
+} SdItem;
+
+#define MAX_SD_ITEMS 512
+#define SD_TITLE "On your SD card"
+static SdItem g_sd[MAX_SD_ITEMS];
+static int g_sd_count;
+static bool g_sd_by_game;
+static char g_sd_message[192];
+static const int TABS_SD[] = { 500, 790, 930, 0 };
+
+static AppEntry *app_for_title(u64 title_id) {
+    if (!title_id) return NULL;
+    for (int i = 0; i < g_apps.count; i++) {
+        AppEntry *a = &g_apps.entries[i];
+        u64 id = a->application_id;
+        if (title_id == id || title_id == patch_id_for(id) || dlc_belongs_to(title_id, id)) return a;
+    }
+    return NULL;
+}
+
+// What the console has of the game: "Game on 1.2.0", or "Not installed".
+static void game_state(const AppEntry *a, char *out, size_t size) {
+    if (!a || !a->content_found) snprintf(out, size, "Not installed");
+    else snprintf(out, size, "Game on %s", a->display_version[0] ? a->display_version : "?");
+}
+
+// The version in a file name like "Game [0100...800][v393216].nsp", or -1 when it has none.
+static s64 version_in_label(const char *label) {
+    const char *p = strstr(label, "[v");
+    if (!p || !isdigit((unsigned char)p[2])) return -1;
+    return strtoll(p + 2, NULL, 10);
+}
+
+static SdItem *sd_add(SdKind kind, AppEntry *app, const char *label) {
+    if (g_sd_count >= MAX_SD_ITEMS) return NULL;
+    SdItem *it = &g_sd[g_sd_count++];
+    memset(it, 0, sizeof(*it));
+    it->kind = kind;
+    it->app = app;
+    it->game = app && has_name(app) ? app->name : label;
+    return it;
+}
+
+static int sd_compare(const void *a, const void *b) {
+    const SdItem *x = a, *y = b;
+    if (g_sd_by_game) {
+        int c = strcasecmp(x->game, y->game);
+        return c ? c : strcmp(x->what, y->what);
+    }
+    return x->size < y->size ? 1 : x->size > y->size ? -1 : 0;
+}
+
+static void sd_collect(void) {
+    g_sd_count = 0;
+
+    static UpdateList list;
+    for (int i = 0; i < g_apps.count; i++) {
+        AppEntry *a = &g_apps.entries[i];
+        if (a->backup_count == 0) continue;
+        content_list_backups(a->application_id, &list);
+        for (int j = 0; j < list.count; j++) {
+            SdItem *it = sd_add(SD_BACKUP, a, a->name);
+            if (!it) break;
+            it->backup = list.entries[j];
+            it->size = content_backup_size(a->application_id, it->backup.key.version);
+            char ver[32];
+            format_version(&it->backup, ver, sizeof(ver));
+            snprintf(it->what, sizeof(it->what), "Saved update %.24s", ver);
+            it->installed = a->has_update && a->installed_version == it->backup.key.version;
+            if (it->installed) snprintf(it->status, sizeof(it->status), "Installed");
+            else game_state(a, it->status, sizeof(it->status));
+        }
+    }
+
+    const UpdateSource *srcs[MAX_UPDATE_SOURCES];
+    int n = update_files_all(srcs, MAX_UPDATE_SOURCES);
+    for (int i = 0; i < n; i++) {
+        const UpdateSource *s = srcs[i];
+        u64 id = s->title_id;
+        AppEntry *a = app_for_title(id);
+        SdItem *it = sd_add(SD_FILE, a, s->label);
+        if (!it) break;
+        it->src = s;
+        it->size = update_source_size(s);
+        if (!id) {
+            snprintf(it->what, sizeof(it->what), "File, no title ID");
+            snprintf(it->status, sizeof(it->status), "?");
+        } else if ((id & 0x1FFF) == 0) {
+            snprintf(it->what, sizeof(it->what), "Game file");
+            it->installed = a && a->base_installed;
+            snprintf(it->status, sizeof(it->status), it->installed ? "Installed" : "Not installed");
+        } else if ((id & 0xFFF) == 0x800) {
+            snprintf(it->what, sizeof(it->what), "Update file");
+            it->update_file = true;
+            s64 ver = version_in_label(s->label);
+            it->installed = a && a->has_update && ver >= 0 && (u64)ver <= a->installed_version;
+            if (it->installed) snprintf(it->status, sizeof(it->status), "Installed");
+            else game_state(a, it->status, sizeof(it->status));
+        } else {
+            snprintf(it->what, sizeof(it->what), "DLC file %03lX", id & 0xFFF);
+            if (a) {
+                static UpdateList dlc;
+                content_list_dlc(a->application_id, &dlc);
+                for (int j = 0; j < dlc.count; j++)
+                    if (dlc.entries[j].key.id == id) it->installed = true;
+            }
+            snprintf(it->status, sizeof(it->status), it->installed ? "Installed" : "Not installed");
+        }
+    }
+
+    const SkippedFile *skipped[32];
+    n = update_files_skipped(0, skipped, 32);
+    for (int i = 0; i < n; i++) {
+        SdItem *it = sd_add(SD_SKIPPED, app_for_title(skipped[i]->title_id), skipped[i]->label);
+        if (!it) break;
+        it->skip = skipped[i];
+        it->size = update_skipped_size(skipped[i]);
+        snprintf(it->what, sizeof(it->what), "File it can't use");
+        snprintf(it->status, sizeof(it->status), "Can't install");
+    }
+
+    qsort(g_sd, g_sd_count, sizeof(SdItem), sd_compare);
+}
+
+static void sd_header(void *ctx) {
+    (void)ctx;
+    if (g_sd_count == 0) {
+        ui_text("VersionForge has nothing on your SD card right now.");
+        ui_printf("\n");
+        ui_text("Updates are saved to " BACKUP_BASE_PATH "/ when you downgrade a game.");
+        ui_text("Files you copy from a PC go in " APP_DATA_PATH "/updates/, dlc/ or games/.");
+        return;
+    }
+    if (g_sd_message[0]) {
+        ui_printf("%s\n", g_sd_message);
+    } else {
+        u64 total = 0;
+        for (int i = 0; i < g_sd_count; i++) total += g_sd[i].size;
+        char size[32];
+        ui_format_size(total, size, sizeof(size));
+        ui_printf("%d item%s, %s in all. " COLOR_MUTED "%s" COLOR_RESET "\n", g_sd_count,
+            g_sd_count == 1 ? "" : "s", size, g_sd_by_game ? "Sorted by game." : "Biggest first.");
+    }
+    ui_set_tabs(TABS_SD);
+    ui_printf(COLOR_MUTED "Game\tWhat\tSize\tStatus" COLOR_RESET "\n");
+    ui_set_tabs(NULL);
+}
+
+// Asks first, then deletes one item. True when something was deleted.
+static bool sd_delete(SdItem *it) {
+    char size[32], path[512];
+    ui_format_size(it->size, size, sizeof(size));
+    if (it->kind == SD_BACKUP)
+        content_backup_path(it->app->application_id, it->backup.key.version, path, sizeof(path));
+    else
+        snprintf(path, sizeof(path), "%s", it->kind == SD_FILE ? it->src->path : it->skip->path);
+    const char *where = !strncmp(path, "sdmc:", 5) ? path + 5 : path;   // as a PC shows it
+
+    ui_screen(SD_TITLE);
+    heading("Delete this from your SD card?");
+    ui_set_tabs(UI_TABS_LABEL);
+    ui_printf("Game\t%s\n", it->game);
+    ui_printf("What\t%s\n", it->what);
+    ui_printf("Size\t%s\n", size);
+    ui_printf("Where\t%s\n", where);
+    ui_set_tabs(NULL);
+    ui_printf("\n");
+    if (it->kind == SD_SKIPPED) {
+        ui_printf("%s\n", it->skip->why);
+    } else if (it->kind == SD_BACKUP && it->installed) {
+        ui_note("This update is installed, so this is a spare copy. Downgrading saves it again.");
+    } else if (it->kind == SD_BACKUP) {
+        ui_warn("This is the only saved copy of this update.");
+        ui_text("Without it, \"Restore saved update\" can't put this version back.");
+    } else if (it->installed) {
+        ui_note("It's installed on the console, so this copy isn't needed to install it.");
+    } else if (it->update_file && it->app && it->app->has_update) {
+        ui_printf("The game has update %s installed. If this file is that update or an\n",
+            it->app->display_version[0] ? it->app->display_version : "?");
+        ui_text("older one, it isn't needed.");
+    } else {
+        ui_warn("It isn't installed on the console.");
+        ui_text("To install it later, you'd have to copy it from your PC again.");
+    }
+    if (!ui_confirm("Delete", "Cancel")) return false;
+
+    snprintf(g_sd_message, sizeof(g_sd_message), COLOR_GREEN "Deleted: %.80s, %s." COLOR_RESET, it->game, it->what);
+    bool ok = it->kind == SD_BACKUP ? R_SUCCEEDED(content_delete_backup(it->app->application_id, it->backup.key.version))
+            : it->kind == SD_FILE   ? update_source_delete(it->src)
+                                    : update_skipped_delete(it->skip);
+    update_files_scan();
+    if (it->app) app_entry_refresh(it->app);
+    if (!ok) {
+        g_sd_message[0] = '\0';
+        explain(SD_TITLE, "Not all of it could be deleted",
+            "Delete the rest on a PC: put the SD card in your PC (or connect the\n"
+            "console over USB) and delete:\n%s\n\n"
+            "If it still can't be deleted, restart the console and try again.", where);
+    }
+    return true;
+}
+
+static void show_sd_card(void) {
+    static const char *items[MAX_SD_ITEMS];
+    static char labels[MAX_SD_ITEMS][256];
+    int sel = 0;
+    g_sd_message[0] = '\0';
+
+    ui_screen(SD_TITLE);
+    ui_note("Reading your SD card...");
+    ui_present();
+    sd_collect();
+
+    while (appletMainLoop()) {
+        for (int i = 0; i < g_sd_count; i++) {
+            const SdItem *it = &g_sd[i];
+            char size[32];
+            ui_format_size(it->size, size, sizeof(size));
+            snprintf(labels[i], sizeof(labels[i]), "%.120s\t%s\t%s\t%s%s", it->game, it->what, size,
+                it->installed ? COLOR_GREEN : COLOR_MUTED, it->status);
+            items[i] = labels[i];
+        }
+        Menu m = {
+            .title = SD_TITLE, .items = items, .count = g_sd_count, .sel = sel,
+            .tabs = TABS_SD, .info = sd_header,
+            .hints = g_sd_count ? BTN_A " Delete      " BTN_Y " Sort by game / size      " BTN_B " Back" : BTN_B " Back",
+            .buttons = HidNpadButton_Y,
+        };
+        u64 btn = menu_run(&m);
+        sel = m.sel;
+        g_sd_message[0] = '\0';
+
+        if (btn == HidNpadButton_Y) {
+            g_sd_by_game = !g_sd_by_game;
+            qsort(g_sd, g_sd_count, sizeof(SdItem), sd_compare);
+            sel = 0;
+        } else if (btn == HidNpadButton_A) {
+            if (g_sd_count > 0 && sd_delete(&g_sd[sel])) {
+                ui_screen(SD_TITLE);
+                ui_note("Reading your SD card...");
+                ui_present();
+                sd_collect();
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Home screen
 // ---------------------------------------------------------------------------
 
@@ -995,17 +1298,93 @@ static const char *list_status(const AppEntry *a) {
     return COLOR_MUTED "Original";
 }
 
+// Which games the list shows; L and R switch between them.
+typedef enum {
+    FILTER_ALL, FILTER_UPDATE, FILTER_DOWNGRADED, FILTER_WONT_START, FILTER_SD, FILTER_GONE, FILTER_COUNT,
+} Filter;
+
+static const char *const filter_names[FILTER_COUNT] = {
+    "All games", "Update installed", "Downgraded", "Won't start", "Files on SD card", "Not installed",
+};
+static int g_filter = FILTER_ALL;
+
+static bool filter_match(const AppEntry *a, int filter) {
+    switch (filter) {
+        case FILTER_UPDATE:     return a->has_update;
+        case FILTER_DOWNGRADED: return !a->has_update && a->content_found && a->backup_count > 0;
+        case FILTER_WONT_START: return a->content_found && (app_needs_launch_fix(a) || app_blacklisted(a));
+        case FILTER_SD:         return a->backup_count > 0 || a->update_file_count > 0 ||
+                                       a->dlc_file_count > 0 || a->game_file_count > 0;
+        case FILTER_GONE:       return !a->content_found;
+        default:                return true;
+    }
+}
+
 static void list_header(void *ctx) {
-    (void)ctx;
+    int shown = *(const int *)ctx;
     if (g_apps.count == 0) {
         ui_text("No games are installed.");
         ui_text("To install one, copy its .nsp file or unzipped folder to");
         ui_text(GAME_FILES_PATH "/ on your SD card, open VersionForge again and press X.");
         return;
     }
+    if (shown == 0) {
+        ui_printf("No games are in \"%s\". Press L or R to show other games.\n", filter_names[g_filter]);
+        return;
+    }
     ui_set_tabs(UI_TABS_GAMES);
     ui_printf(COLOR_MUTED "Game\tVersion\tStatus" COLOR_RESET "\n");
     ui_set_tabs(NULL);
+}
+
+// The game opened last, so VersionForge starts on it next time. 0 if none.
+static u64 last_game_load(void) {
+    FILE *f = fopen(LAST_GAME_PATH, "r");
+    if (!f) return 0;
+    u64 id = 0;
+    if (fscanf(f, "%lx", &id) != 1) id = 0;
+    fclose(f);
+    return id;
+}
+
+static void last_game_save(u64 id) {
+    FILE *f = fopen(LAST_GAME_PATH, "w");
+    if (!f) return;
+    fprintf(f, "%016lX\n", id);
+    fclose(f);
+}
+
+// Status text without its colour code.
+static const char *plain(const char *s) {
+    while (*s == '\033') {
+        const char *m = strchr(s, 'm');
+        if (!m) break;
+        s = m + 1;
+    }
+    return s;
+}
+
+// Every game with its version, title IDs and what's saved, for reading on a PC.
+// Written when VersionForge starts and when it closes.
+static void write_report(void) {
+    FILE *f = fopen(REPORT_PATH, "w");
+    if (!f) return;
+    fprintf(f, "VersionForge %s: %d games\n", APP_VERSION, g_apps.count);
+    for (int i = 0; i < g_apps.count; i++) {
+        const AppEntry *a = &g_apps.entries[i];
+        u64 id = a->application_id;
+        fprintf(f, "\n%s\n", a->name);
+        fprintf(f, "  Version:        %s (%s)\n", a->display_version[0] ? a->display_version : "unknown",
+            plain(list_status(a)));
+        fprintf(f, "  Title IDs:      game %016lX, update %016lX, DLC %013lXxxx\n", id, patch_id_for(id),
+            (id + 0x1000) >> 12);
+        if (a->dlc_installed) fprintf(f, "  DLC installed:  %d\n", a->dlc_installed);
+        if (a->saved_versions[0]) fprintf(f, "  Saved updates:  %s\n", a->saved_versions);
+        if (a->update_file_count || a->dlc_file_count || a->game_file_count)
+            fprintf(f, "  Files from PC:  %d update, %d DLC, %d game\n",
+                a->update_file_count, a->dlc_file_count, a->game_file_count);
+    }
+    fclose(f);
 }
 
 static void show_about(void) {
@@ -1017,6 +1396,7 @@ static void show_about(void) {
     ui_set_tabs(UI_TABS_LABEL);
     ui_printf("Saved updates\t" COLOR_MUTED BACKUP_BASE_PATH "/" COLOR_RESET "\n");
     ui_printf("Files from a PC\t" COLOR_MUTED APP_DATA_PATH "/updates/, dlc/, games/" COLOR_RESET "\n");
+    ui_printf("List of games\t" COLOR_MUTED REPORT_PATH COLOR_RESET "\n");
     ui_set_tabs(NULL);
     ui_printf("\n");
     ui_note("Credits: stb_truetype by Sean Barrett (public domain), launch version reset");
@@ -1027,37 +1407,57 @@ static void show_about(void) {
 static void show_home(void) {
     static const char *items[MAX_APPS];
     static char labels[MAX_APPS][640];
-    int sel = 0;
+    static int row_app[MAX_APPS];   // list row -> g_apps entry
+    // The selection follows the game, so it stays put when the list is re-sorted or filtered.
+    u64 keep = last_game_load();
 
     while (appletMainLoop()) {
+        int shown = 0, sel = 0;
         for (int i = 0; i < g_apps.count; i++) {
             const AppEntry *a = &g_apps.entries[i];
-            snprintf(labels[i], sizeof(labels[i]), "%s\t%s\t%s",
+            if (!filter_match(a, g_filter)) continue;
+            if (a->application_id == keep) sel = shown;
+            snprintf(labels[shown], sizeof(labels[shown]), "%s\t%s\t%s",
                 a->name, a->display_version[0] ? a->display_version : "?", list_status(a));
-            items[i] = labels[i];
+            items[shown] = labels[shown];
+            row_app[shown++] = i;
         }
+        char title[64];
+        if (g_filter == FILTER_ALL) snprintf(title, sizeof(title), "Your games");
+        else snprintf(title, sizeof(title), "Your games: %s (%d)", filter_names[g_filter], shown);
 
         Menu m = {
-            .title = "Your games", .items = items, .count = g_apps.count, .sel = sel,
-            .tabs = UI_TABS_GAMES, .info = list_header,
-            .hints = BTN_A " Open      " BTN_X " Install a game      " BTN_Y " About      " BTN_PLUS " Exit",
-            .buttons = HidNpadButton_Plus | HidNpadButton_X | HidNpadButton_Y,
+            .title = title, .items = items, .count = shown, .sel = sel,
+            .tabs = UI_TABS_GAMES, .info = list_header, .ctx = &shown,
+            .hints = BTN_A " Open   " BTN_X " Install game   " BTN_MINUS " SD card   " BTN_L BTN_R " Filter   "
+                     BTN_Y " About   " BTN_PLUS " Exit",
+            .buttons = HidNpadButton_Plus | HidNpadButton_X | HidNpadButton_Y | HidNpadButton_Minus |
+                       HidNpadButton_L | HidNpadButton_R,
         };
         u64 btn = menu_run(&m);
-        sel = m.sel;
+        AppEntry *picked = shown > 0 ? &g_apps.entries[row_app[m.sel]] : NULL;
+        if (picked) keep = picked->application_id;
 
         if (btn == HidNpadButton_A) {
-            if (g_apps.count > 0) show_game(&g_apps.entries[sel]);
+            if (picked) {
+                last_game_save(keep);
+                show_game(picked);
+            }
         } else if (btn == HidNpadButton_X) {
-            // A new game re-reads and re-sorts the list: select it, or keep the same game selected.
-            u64 keep = g_apps.count > 0 ? g_apps.entries[sel].application_id : 0;
+            // A new game re-reads and re-sorts the list: show it, selected.
             u64 added = do_install(NULL, UPDATE_KIND_GAME);
-            if (added) keep = added;
-            for (int i = 0; i < g_apps.count; i++)
-                if (g_apps.entries[i].application_id == keep) sel = i;
+            if (added) {
+                keep = added;
+                g_filter = FILTER_ALL;
+            }
+        } else if (btn == HidNpadButton_Minus) {
+            show_sd_card();
+        } else if (btn & (HidNpadButton_L | HidNpadButton_R)) {
+            g_filter = (g_filter + ((btn & HidNpadButton_R) ? 1 : FILTER_COUNT - 1)) % FILTER_COUNT;
         } else if (btn == HidNpadButton_Y) {
             show_about();
         } else {
+            if (keep) last_game_save(keep);
             return;
         }
     }
@@ -1127,8 +1527,10 @@ int main(int argc, char *argv[]) {
         ui_error_code(rc);
         ui_wait_ok();
     } else {
+        write_report();
         // Shown even with no games, so one can be installed with X.
         show_home();
+        write_report();
     }
 
     content_exit();

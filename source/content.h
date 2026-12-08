@@ -105,10 +105,16 @@ Result content_install_update(u64 application_id, const UpdateSource *src, bool 
 
 // The game's DLC installed on the console (system memory and SD card).
 Result content_list_dlc(u64 application_id, UpdateList *out);
-// Copies one installed DLC to DLC_FILES_PATH/<DLC ID> v<version>/ as its .nca files and
-// .cnmt.nca, the unzipped layout content_install_update reads. No ticket is copied: the
-// console keeps its own, so the copy reinstalls on this console. done/total: progress bytes.
-Result content_save_dlc(const UpdateEntry *dlc, u64 *done, u64 total);
+// Copies one installed DLC to DLC_FILES_PATH/<game name> [<DLC ID>] v<version>/ (without the
+// name when game_name is NULL) as its .nca files and .cnmt.nca, the unzipped layout
+// content_install_update reads. No ticket is copied: the console keeps its own, so the copy
+// reinstalls on this console. done/total: progress bytes.
+Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done, u64 total);
+// A saved update's folder, its size, and deleting it (with the game's folder once no saved
+// update is left in it).
+void content_backup_path(u64 application_id, u32 version, char *out, size_t out_size);
+u64 content_backup_size(u64 application_id, u32 version);
+Result content_delete_backup(u64 application_id, u32 version);
 
 // Moves backups from OLD_BACKUP_BASE_PATH to BACKUP_BASE_PATH. Returns how many folders moved.
 int content_migrate_backups(void);

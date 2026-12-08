@@ -12,6 +12,8 @@ A Switch 2 homebrew app for kaiHEN that downgrades installed games to version 1.
 - **Install a game:** installs a game the console doesn't have yet (press **X** on the game list).
 - **Let this version start:** clears the "update required" prompt for a game that was already downgraded some other way.
 - **Hide the update notice:** stops the "A new update is available" message when a downgraded game starts, by editing Nintendo's version list on the console. Offered right after a downgrade.
+- **On your SD card** (press **−** on the game list): everything VersionForge keeps on your SD card (saved updates, saved DLC and files from your PC) with its size and whether it's installed. Pick one and press **A** to delete it.
+- **Tidy installs:** after installing an update, DLC or game from your SD card, VersionForge asks whether to delete the file, since it isn't needed any more.
 
 **Details** shows the title IDs the game's files use (the game, its update, and its DLC, which all start the same way), installed and saved updates, and whether the console has tickets (licenses) for the game, its update and its DLC. "yes (account)" means the ticket is tied to an account on this console.
 
@@ -48,6 +50,10 @@ Every game has the same menu with all of these. When one can't be used right now
 2. Choose **Downgrade / remove update**, read the summary, and press **A**.
 3. To go back to the update later, open the same game and choose **Restore saved update**.
 
+Press **L** or **R** on the game list to show only some of your games: **Update installed**, **Downgraded**, **Won't start**, **Files on SD card** or **Not installed**. VersionForge opens on the game you used last.
+
+`sdmc:/VersionForge/report.txt` lists every game with its version, title IDs, DLC and what's saved, for reading on a PC. VersionForge writes it each time it starts and closes.
+
 Games you deleted still show up at the bottom of the list as **Not installed**, as long as their save data or a VersionForge backup is still on the console. To put one back, copy its `.nsp` file to `sdmc:/VersionForge/games/`, open it and choose **Install this game from SD card**, or redownload it from the Nintendo eShop. VersionForge keeps the names of the games it has seen in `sdmc:/VersionForge/known_games.txt`, so a game deleted later keeps its name; one deleted before that may show its title ID instead.
 
 To name a game that shows only its title ID (its **Details** screen says which line to add):
@@ -67,11 +73,11 @@ The game kaiHEN is running through can't be changed while it's in use. To change
 
 VersionForge finds the files by their ticket (`.tik` file), or by the title ID in the file or folder name, for example `Game [0100F2C0115B6800].nsp`. The game's screen shows what it found under **On your SD card**. If an older update is installed, a newer one replaces it and the older one is removed.
 
-DLC needs a ticket the console accepts: DLC bought on this console and account works, and so does DLC with a common ticket. If the console refuses a ticket, VersionForge offers to install without it, which works when the license is already on this console. The file on the SD card is kept, so delete it once it's installed.
+DLC needs a ticket the console accepts: DLC bought on this console and account works, and so does DLC with a common ticket. If the console refuses a ticket, VersionForge offers to install without it, which works when the license is already on this console. When it's installed, VersionForge asks whether to delete the file from your SD card.
 
 ## Save DLC and reinstall it later
 
-1. Open the game in VersionForge and choose **Save DLC to SD card**, then press **A**. Every DLC installed for it is copied to `sdmc:/VersionForge/dlc/`, one folder each, named by the DLC's title ID and version. The DLC stays installed.
+1. Open the game in VersionForge and choose **Save DLC to SD card**, then press **A**. Every DLC installed for it is copied to `sdmc:/VersionForge/dlc/`, one folder each, named like `Mario Kart 8 Deluxe [0100152000023001] v0` (the game, the DLC's title ID and its version). The DLC stays installed.
 2. To put it back (for example after deleting it in System Settings > Data Management), open the game and choose **Install DLC from SD card**.
 
 No ticket is copied. The console keeps the DLC's license, so the copy reinstalls on the same console; it won't work on another one.
@@ -98,7 +104,7 @@ The install screens name these when it finds them, with what to do:
 ## Good to know
 
 - **Back up your saves first.** Save data made with a newer version may not load on 1.0.0. JKSV can back them up.
-- **Saved updates** are stored in `sdmc:/VersionForge/backups/`, one folder per game, named with its title ID and name, for example `0100152000022000 Mario Kart 8 Deluxe`. Folders that are just a title ID get the name added the next time VersionForge starts; for a game that shows only its title ID, name it in `known_games.txt` first (see above). Each one is the full update, so they can be large. Delete a game's folder there to free the space once you no longer need that update.
+- **Saved updates** are stored in `sdmc:/VersionForge/backups/`, one folder per game, named with its title ID and name, for example `0100152000022000 Mario Kart 8 Deluxe`. Folders that are just a title ID get the name added the next time VersionForge starts; for a game that shows only its title ID, name it in `known_games.txt` first (see above). Each one is the full update, so they can be large. To free the space, press **−** on the game list, pick the saved update you no longer need and press **A** to delete it.
 - **Upgrading from 2.0.x:** backups in the old `sdmc:/switch/VersionForge/backups/` folder are moved to the new folder automatically the first time you open 2.1.0.
 - **If a game still asks for an update** after downgrading, restart the console. If it keeps asking, open the game in VersionForge and choose **Let this version start**.
 - **Playing with the newer update again** makes the console require it again. Downgrading again clears it.

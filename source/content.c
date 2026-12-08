@@ -606,11 +606,10 @@ static void make_name_path(u64 application_id, char *out, size_t out_size) {
     snprintf(out, out_size, "%s/name.txt", game_dir);
 }
 
-// "<title ID> <name>", without the characters a folder name on the SD card can't hold.
-// ':' becomes " -" ("Zelda: Tears" -> "Zelda - Tears"). The name is cut at 64 bytes.
-static void backup_folder_name(u64 application_id, const char *name, char *out, size_t out_size) {
-    size_t n = snprintf(out, out_size, "%016lX ", application_id);
-    size_t max = n + 64 < out_size ? n + 64 : out_size - 1;
+// The name without the characters a folder name on the SD card can't hold, cut at 64 bytes.
+// ':' becomes " -" ("Zelda: Tears" -> "Zelda - Tears"). Empty when nothing is left.
+static void safe_folder_name(const char *name, char *out, size_t out_size) {
+    size_t n = 0, max = out_size - 1 < 64 ? out_size - 1 : 64;
     const char *p = name;
     for (; *p && n < max; p++) {
         unsigned char c = *p;
@@ -624,11 +623,54 @@ static void backup_folder_name(u64 application_id, const char *name, char *out, 
         out[n++] = c;
     }
     if (((unsigned char)*p & 0xC0) == 0x80) {  // cut in the middle of a character: drop all of it
-        while (n > 17 && ((unsigned char)out[n - 1] & 0xC0) == 0x80) n--;
-        if (n > 17) n--;
+        while (n > 0 && ((unsigned char)out[n - 1] & 0xC0) == 0x80) n--;
+        if (n > 0) n--;
     }
-    while (n > 16 && (out[n - 1] == ' ' || out[n - 1] == '.')) n--;
+    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '.')) n--;
     out[n] = '\0';
+}
+
+// "<title ID> <name>", or just "<title ID>" when the name has nothing usable.
+static void backup_folder_name(u64 application_id, const char *name, char *out, size_t out_size) {
+    char safe[72];
+    safe_folder_name(name, safe, sizeof(safe));
+    if (safe[0]) snprintf(out, out_size, "%016lX %s", application_id, safe);
+    else snprintf(out, out_size, "%016lX", application_id);
+}
+
+void content_backup_path(u64 application_id, u32 version, char *out, size_t out_size) {
+    make_backup_dir(application_id, version, out, out_size);
+}
+
+u64 content_backup_size(u64 application_id, u32 version) {
+    char dir[512];
+    make_backup_dir(application_id, version, dir, sizeof(dir));
+    return sd_path_size(dir);
+}
+
+Result content_delete_backup(u64 application_id, u32 version) {
+    char dir[512], game_dir[160];
+    make_backup_dir(application_id, version, dir, sizeof(dir));
+    bool ok = sd_delete_tree(dir);
+
+    // With no saved update left, the game's folder goes too (its name stays in known_games.txt).
+    backup_game_dir(application_id, game_dir, sizeof(game_dir));
+    bool any_left = false;
+    DIR *d = opendir(game_dir);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL)
+            if (ent->d_name[0] == 'v') any_left = true;
+        closedir(d);
+        if (!any_left) {
+            char path[192];
+            snprintf(path, sizeof(path), "%s/name.txt", game_dir);
+            remove(path);
+            rmdir(game_dir);
+            g_backup_dir_count = -1;
+        }
+    }
+    return ok ? 0 : RC_IO;
 }
 
 void content_save_name(u64 application_id, const char *name) {
@@ -1232,7 +1274,18 @@ static Result save_nca(Storage *s, const NcmContentId *cid, const char *path, u8
     return rc;
 }
 
-Result content_save_dlc(const UpdateEntry *dlc, u64 *done, u64 total) {
+// "<game name> [<DLC ID>] v<version>", the way PC files are often named, or
+// "<DLC ID> v<version>" without a name.
+static void dlc_save_dir(const UpdateEntry *dlc, const char *game_name, char *out, size_t out_size) {
+    char safe[72] = "";
+    if (game_name) safe_folder_name(game_name, safe, sizeof(safe));
+    if (safe[0])
+        snprintf(out, out_size, DLC_FILES_PATH "/%s [%016lX] v%u", safe, dlc->key.id, dlc->key.version);
+    else
+        snprintf(out, out_size, DLC_FILES_PATH "/%016lX v%u", dlc->key.id, dlc->key.version);
+}
+
+Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done, u64 total) {
     Storage *s = get_storage(dlc->storage);
     if (!s) return RC_NOT_FOUND;
 
@@ -1241,8 +1294,11 @@ Result content_save_dlc(const UpdateEntry *dlc, u64 *done, u64 total) {
     Result rc = ncmContentMetaDatabaseListContentInfo(&s->db, &count, infos, MAX_CONTENT_INFOS, &dlc->key, 0);
     if (R_FAILED(rc)) return rc;
 
-    char dir[96], name[64], path[640];
-    snprintf(dir, sizeof(dir), DLC_FILES_PATH "/%016lX v%u", dlc->key.id, dlc->key.version);
+    // The folder 2.6.0 used (no name) counts as saved too.
+    char dirs[2][160], name[64], path[640];
+    dlc_save_dir(dlc, game_name, dirs[0], sizeof(dirs[0]));
+    dlc_save_dir(dlc, NULL, dirs[1], sizeof(dirs[1]));
+    const char *dir = dirs[0];
 
     // The .cnmt.nca goes last: VersionForge only offers a folder that has one, so a copy
     // that stops halfway is never offered for installing. Without one it couldn't be installed.
@@ -1251,9 +1307,11 @@ Result content_save_dlc(const UpdateEntry *dlc, u64 *done, u64 total) {
         if (infos[i].content_type != NcmContentType_Meta) continue;
         has_meta = true;
         nca_name(&infos[i].content_id, name, sizeof(name));
-        snprintf(path, sizeof(path), "%s/%.32s.cnmt.nca", dir, name);
-        struct stat st;
-        if (stat(path, &st) == 0) return CONTENT_RC_ALREADY_SAVED;
+        for (int d = 0; d < 2; d++) {
+            snprintf(path, sizeof(path), "%s/%.32s.cnmt.nca", dirs[d], name);
+            struct stat st;
+            if (stat(path, &st) == 0) return CONTENT_RC_ALREADY_SAVED;
+        }
     }
     if (!has_meta) return RC_NOT_FOUND;
 

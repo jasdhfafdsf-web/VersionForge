@@ -39,6 +39,7 @@ typedef struct {
 // Files found in the folders that can't be installed as they are (.nsz, .xci, split files
 // without their archive bit, unreadable .nsp files).
 typedef struct {
+    char path[512];    // where it is
     char label[96];    // the file or folder name
     u64 title_id;      // from the name; 0 if it has none
     const char *why;   // two lines: what's wrong and what to do on the PC
@@ -54,6 +55,21 @@ int update_files_for(u64 application_id, UpdateKind kind, const UpdateSource **o
 bool update_files_name(u64 application_id, char *out, size_t size);
 // Skipped files that may belong to this game (or have no title ID); application_id 0 means all.
 int update_files_skipped(u64 application_id, const SkippedFile **out, int max);
+// Every source found.
+int update_files_all(const UpdateSource **out, int max);
+
+// The space a source takes, and deleting it: the .nsp file, or the folder's own files (another
+// .nsp sitting in the same folder stays). Folders left empty are removed too, up to the
+// updates, dlc or games folder. False when something couldn't be deleted.
+u64 update_source_size(const UpdateSource *src);
+bool update_source_delete(const UpdateSource *src);
+u64 update_skipped_size(const SkippedFile *k);
+bool update_skipped_delete(const SkippedFile *k);
+
+// A file's size, or the size of everything in a folder.
+u64 sd_path_size(const char *path);
+// Deletes a file, or a folder with everything in it.
+bool sd_delete_tree(const char *path);
 
 const SourceFile *update_source_find(const UpdateSource *src, const char *name);
 const SourceFile *update_source_find_suffix(const UpdateSource *src, const char *suffix);

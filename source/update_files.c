@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <switch.h>
 #include "update_files.h"
 #include "content.h"
@@ -127,6 +128,7 @@ static const char *base_name(const char *path) {
 static void add_skipped(const char *path, const char *why) {
     if (g_skipped_count >= MAX_SKIPPED) return;
     SkippedFile *k = &g_skipped[g_skipped_count++];
+    snprintf(k->path, sizeof(k->path), "%.511s", path);
     snprintf(k->label, sizeof(k->label), "%s", base_name(path));
     k->title_id = title_id_from_name(path);
     k->why = why;
@@ -329,4 +331,120 @@ int update_files_skipped(u64 application_id, const SkippedFile **out, int max) {
             out[n++] = &g_skipped[i];
     }
     return n;
+}
+
+int update_files_all(const UpdateSource **out, int max) {
+    int n = 0;
+    for (int i = 0; i < g_source_count && n < max; i++) out[n++] = &g_sources[i];
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// Sizes and deleting
+// ---------------------------------------------------------------------------
+
+static bool is_package(const char *name) {
+    return ends_with(name, ".nsp") || ends_with(name, ".nsz") || ends_with(name, ".xci") || ends_with(name, ".xcz");
+}
+
+u64 sd_path_size(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return (u64)st.st_size;
+    DIR *d = opendir(path);
+    if (!d) return 0;
+    u64 total = 0;
+    struct dirent *ent;
+    char child[768];
+    while ((ent = readdir(d)) != NULL) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+        total += sd_path_size(child);
+    }
+    closedir(d);
+    return total;
+}
+
+bool sd_delete_tree(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    if (!S_ISDIR(st.st_mode)) return remove(path) == 0;
+    // One entry at a time, re-reading the folder each time, so deleting doesn't upset readdir.
+    char child[768];
+    for (;;) {
+        DIR *d = opendir(path);
+        if (!d) return false;
+        bool found = false;
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+            snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+            found = true;
+            break;
+        }
+        closedir(d);
+        if (!found) break;
+        if (!sd_delete_tree(child)) return false;
+    }
+    return rmdir(path) == 0;
+}
+
+static bool is_top_folder(const char *dir) {
+    return !strcmp(dir, UPDATE_FILES_PATH) || !strcmp(dir, DLC_FILES_PATH) || !strcmp(dir, GAME_FILES_PATH);
+}
+
+// Removes dir and the folders above it while they're empty, stopping at the updates, dlc
+// and games folders. Only folders inside VersionForge's own folder are touched.
+static void remove_empty_dirs(const char *dir) {
+    char p[512];
+    snprintf(p, sizeof(p), "%s", dir);
+    while (!is_top_folder(p) && !strncmp(p, APP_DATA_PATH "/", strlen(APP_DATA_PATH "/")) && rmdir(p) == 0) {
+        char *slash = strrchr(p, '/');
+        if (!slash) break;
+        *slash = '\0';
+    }
+}
+
+static void remove_parent_dirs(const char *path) {
+    char parent[512];
+    snprintf(parent, sizeof(parent), "%s", path);
+    char *slash = strrchr(parent, '/');
+    if (!slash) return;
+    *slash = '\0';
+    remove_empty_dirs(parent);
+}
+
+u64 update_source_size(const UpdateSource *src) {
+    if (src->is_nsp) return sd_path_size(src->path);
+    u64 total = 0;
+    for (int i = 0; i < src->count; i++)
+        if (!is_package(src->files[i].name)) total += src->files[i].size;
+    return total;
+}
+
+bool update_source_delete(const UpdateSource *src) {
+    if (src->is_nsp) {
+        bool ok = remove(src->path) == 0 || sd_delete_tree(src->path);
+        remove_parent_dirs(src->path);
+        return ok;
+    }
+    bool ok = true;
+    char path[640];
+    for (int i = 0; i < src->count; i++) {
+        if (is_package(src->files[i].name)) continue;
+        snprintf(path, sizeof(path), "%s/%s", src->path, src->files[i].name);
+        if (remove(path) != 0) ok = false;
+    }
+    remove_empty_dirs(src->path);
+    return ok;
+}
+
+u64 update_skipped_size(const SkippedFile *k) {
+    return sd_path_size(k->path);
+}
+
+bool update_skipped_delete(const SkippedFile *k) {
+    bool ok = sd_delete_tree(k->path);
+    remove_parent_dirs(k->path);
+    return ok;
 }
