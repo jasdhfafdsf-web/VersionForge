@@ -676,7 +676,8 @@ static void do_save_dlc(AppEntry *app) {
     ui_printf("\n");
     if (R_FAILED(rc)) {
         ui_error("Not all of the DLC could be saved.");
-        ui_text("Check that your SD card has free space and is working, then try again.");
+        ui_text("Choose \"Save DLC to SD card\" again: it carries on where it stopped.");
+        ui_text("If it stops again, restart the console, then try once more.");
         ui_error_code(rc);
     } else {
         ui_printf(COLOR_GREEN "Done! %d DLC saved to " DLC_FILES_PATH "/." COLOR_RESET "\n", saved);

@@ -10,7 +10,7 @@ endif
 
 APP_TITLE	:=	VersionForge
 APP_AUTHOR	:=	Amalox
-APP_VERSION := 2.7.0
+APP_VERSION := 2.7.1
 
 # Use libounce for Switch 2 NRO, fall back to libnx for dev builds
 ifneq ($(wildcard $(DEVKITPRO)/libounce/switch2_rules),)

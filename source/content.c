@@ -343,6 +343,69 @@ Result content_sd_free_space(u64 *out_bytes) {
     return rc;
 }
 
+// Copies one content file (NCA) of an installed title to the SD card, writing through the SD
+// card's file system directly so its own error code comes back when something fails.
+// - Written as "<path>.part" at its full size, then renamed: a file under its real name is
+//   always whole, and a full card fails before anything is written.
+// - A file that's already there at its full size is kept, so a copy that stopped carries on.
+// - Files of 4 GiB and more are made as split files, which FAT32 SD cards need.
+// - A write the SD card refuses is tried twice more before giving up.
+static Result copy_content(Storage *s, const NcmContentId *cid, const char *path, u8 *buf,
+                           u64 *done, u64 total, const char *label) {
+    s64 size = 0;
+    Result rc = ncmContentStorageGetSizeFromContentId(&s->cs, &size, cid);
+    if (R_FAILED(rc)) return rc;
+
+    struct stat st;
+    if (stat(path, &st) == 0 && (s64)st.st_size == size) {
+        *done += (u64)size;
+        ui_progress(label, *done, total);
+        return 0;
+    }
+
+    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+    if (!sd) return RC_NOT_FOUND;
+    // The file system's own paths start at the SD card's root, without "sdmc:".
+    char fs_path[FS_MAX_PATH], fs_part[FS_MAX_PATH];
+    snprintf(fs_path, sizeof(fs_path), "%s", !strncmp(path, "sdmc:", 5) ? path + 5 : path);
+    snprintf(fs_part, sizeof(fs_part), "%.760s.part", fs_path);
+
+    fsFsDeleteFile(sd, fs_part);  // left over from a copy that stopped
+    rc = fsFsCreateFile(sd, fs_part, size, size >= 0xFFFFFFFFLL ? FsCreateOption_BigFile : 0);
+    if (R_FAILED(rc)) return rc;
+    FsFile f;
+    rc = fsFsOpenFile(sd, fs_part, FsOpenMode_Write, &f);
+    if (R_FAILED(rc)) {
+        fsFsDeleteFile(sd, fs_part);
+        return rc;
+    }
+
+    for (s64 offset = 0; offset < size && R_SUCCEEDED(rc); ) {
+        size_t chunk = NCA_READ_BUFFER_SIZE;
+        if (offset + (s64)chunk > size) chunk = (size_t)(size - offset);
+        rc = ncmContentStorageReadContentIdFile(&s->cs, buf, chunk, cid, offset);
+        if (R_SUCCEEDED(rc)) {
+            for (int attempt = 0; attempt < 3; attempt++) {
+                rc = fsFileWrite(&f, offset, buf, chunk, FsWriteOption_None);
+                if (R_SUCCEEDED(rc)) break;
+                svcSleepThread(250000000ULL);
+            }
+        }
+        offset += chunk;
+        *done += chunk;
+        ui_progress(label, *done, total);
+    }
+    if (R_SUCCEEDED(rc)) rc = fsFileFlush(&f);
+    fsFileClose(&f);
+
+    if (R_SUCCEEDED(rc)) {
+        fsFsDeleteFile(sd, fs_path);
+        rc = fsFsRenameFile(sd, fs_part, fs_path);
+    }
+    if (R_FAILED(rc)) fsFsDeleteFile(sd, fs_part);
+    return rc;
+}
+
 Result content_backup_update(u64 application_id, const UpdateEntry *entry) {
     Storage *s = get_storage(entry->storage);
     if (!s) return RC_NOT_FOUND;
@@ -382,28 +445,9 @@ Result content_backup_update(u64 application_id, const UpdateEntry *entry) {
     u8 *buf = malloc(NCA_READ_BUFFER_SIZE);
     if (!buf) return RC_NO_MEM;
 
-    for (s32 i = 0; i < info_count; i++) {
-        s64 nca_size = 0;
-        rc = ncmContentStorageGetSizeFromContentId(&s->cs, &nca_size, &infos[i].content_id);
-        if (R_FAILED(rc)) break;
-
+    for (s32 i = 0; i < info_count && R_SUCCEEDED(rc); i++) {
         make_nca_path(dir, &infos[i].content_id, path, sizeof(path));
-        FILE *f = fopen(path, "wb");
-        if (!f) { rc = RC_IO; break; }
-
-        for (s64 offset = 0; offset < nca_size && R_SUCCEEDED(rc); ) {
-            size_t chunk = NCA_READ_BUFFER_SIZE;
-            if (offset + (s64)chunk > nca_size) chunk = (size_t)(nca_size - offset);
-
-            rc = ncmContentStorageReadContentIdFile(&s->cs, buf, chunk, &infos[i].content_id, offset);
-            if (R_SUCCEEDED(rc) && fwrite(buf, 1, chunk, f) != chunk) rc = RC_IO;
-
-            offset += chunk;
-            done += chunk;
-            ui_progress(BACKUP_STEP_LABEL, done, total);
-        }
-        fclose(f);
-        if (R_FAILED(rc)) break;
+        rc = copy_content(s, &infos[i].content_id, path, buf, &done, total, BACKUP_STEP_LABEL);
     }
     free(buf);
     if (R_FAILED(rc)) return rc;
@@ -1245,35 +1289,6 @@ Result content_list_dlc(u64 application_id, UpdateList *out) {
     return out->count > 0 ? 0 : last;
 }
 
-// Copies one content file out, under a ".part" name until it's complete.
-static Result save_nca(Storage *s, const NcmContentId *cid, const char *path, u8 *buf, u64 *done, u64 total) {
-    s64 size = 0;
-    Result rc = ncmContentStorageGetSizeFromContentId(&s->cs, &size, cid);
-    if (R_FAILED(rc)) return rc;
-
-    char part[700];
-    snprintf(part, sizeof(part), "%s.part", path);
-    FILE *f = fopen(part, "wb");
-    if (!f) return RC_IO;
-    for (s64 offset = 0; offset < size && R_SUCCEEDED(rc); ) {
-        size_t chunk = NCA_READ_BUFFER_SIZE;
-        if (offset + (s64)chunk > size) chunk = (size_t)(size - offset);
-        rc = ncmContentStorageReadContentIdFile(&s->cs, buf, chunk, cid, offset);
-        if (R_SUCCEEDED(rc) && fwrite(buf, 1, chunk, f) != chunk) rc = RC_IO;
-        offset += chunk;
-        *done += chunk;
-        ui_progress(SAVE_DLC_STEP_LABEL, *done, total);
-    }
-    if (fclose(f) != 0 && R_SUCCEEDED(rc)) rc = RC_IO;
-
-    if (R_SUCCEEDED(rc)) {
-        remove(path);
-        if (rename(part, path) != 0) rc = RC_IO;
-    }
-    if (R_FAILED(rc)) remove(part);
-    return rc;
-}
-
 // "<game name> [<DLC ID>] v<version>", the way PC files are often named, or
 // "<DLC ID> v<version>" without a name.
 static void dlc_save_dir(const UpdateEntry *dlc, const char *game_name, char *out, size_t out_size) {
@@ -1324,7 +1339,7 @@ Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done
             if (is_meta != (pass == 1)) continue;
             nca_name(&infos[i].content_id, name, sizeof(name));
             snprintf(path, sizeof(path), "%s/%.32s%s", dir, name, is_meta ? ".cnmt.nca" : ".nca");
-            rc = save_nca(s, &infos[i].content_id, path, buf, done, total);
+            rc = copy_content(s, &infos[i].content_id, path, buf, done, total, SAVE_DLC_STEP_LABEL);
         }
     }
     free(buf);
