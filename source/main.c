@@ -1,6 +1,8 @@
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <switch.h>
 #include "ui.h"
 #include "app_list.h"
@@ -134,7 +136,85 @@ static void heading(const char *text) {
     ui_printf(COLOR_ACCENT "%s" COLOR_RESET "\n\n", text);
 }
 
-static void explain_blacklist(const BlacklistEntry *bl);
+// A screen saying why an action can't run, and what to do instead.
+static void explain(const char *title, const char *head, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void explain(const char *title, const char *head, const char *fmt, ...) {
+    static char text[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    ui_screen(title);
+    heading(head);
+    ui_printf("%s\n", text);
+    ui_wait_ok();
+}
+
+static const char *kind_folder(UpdateKind kind) {
+    return kind == UPDATE_KIND_DLC ? DLC_FILES_PATH : kind == UPDATE_KIND_GAME ? GAME_FILES_PATH : UPDATE_FILES_PATH;
+}
+
+// The first file found that can't be used, and what to do about it. Four lines.
+static void show_skipped(u64 application_id) {
+    const SkippedFile *skipped[16];
+    int n = update_files_skipped(application_id, skipped, 16);
+    if (n == 0) return;
+    char more[24] = "";
+    if (n > 1) snprintf(more, sizeof(more), " (and %d more)", n - 1);
+    ui_printf("\n" COLOR_YELLOW "Found %s%s, but can't use it:" COLOR_RESET "\n", skipped[0]->label, more);
+    ui_printf("%s\n", skipped[0]->why);
+}
+
+// What to copy where, when no files were found for an install. At most 11 lines.
+static void explain_no_files(const char *title, UpdateKind kind, u64 application_id) {
+    ui_screen(title);
+    if (kind == UPDATE_KIND_GAME && !application_id) {
+        heading("No game files found");
+        ui_text("   1.  Copy the game's .nsp file, or its unzipped folder, to");
+        ui_text("        " GAME_FILES_PATH "/ on your SD card.");
+        ui_text("   2.  Open VersionForge again and press X on the game list.");
+        ui_printf("\n");
+        ui_warn("Only install games you own: your own game card dumps, or games you bought.");
+    } else {
+        const char *what = kind == UPDATE_KIND_DLC ? "DLC" : kind == UPDATE_KIND_GAME ? "game" : "update";
+        char head[48];
+        snprintf(head, sizeof(head), "No %s files found", what);
+        heading(head);
+        ui_printf("Copy the %s's .nsp file or unzipped folder to\n", what);
+        ui_printf("%s/ on your SD card, then open VersionForge again.\n\n", kind_folder(kind));
+        ui_text("VersionForge finds it by its ticket (.tik file), or by its title ID in the");
+        if (kind == UPDATE_KIND_DLC)
+            ui_printf("file or folder name. This game's DLC IDs start with %013lX.\n", (application_id + 0x1000) >> 12);
+        else
+            ui_printf("file or folder name, which for this %s is %016lX.\n", what,
+                kind == UPDATE_KIND_UPDATE ? patch_id_for(application_id) : application_id);
+    }
+    show_skipped(application_id);
+    ui_wait_ok();
+}
+
+// A code mod (exefs) only works with the version it was made for; with another one the
+// game usually won't start. Two lines, only when the game has one.
+static void warn_code_mod(u64 application_id) {
+    char path[96];
+    struct stat st;
+    snprintf(path, sizeof(path), "sdmc:/kaihen/contents/%016lx/exefs", application_id);
+    if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    ui_warn("A mod replaces this game's code. If it won't start, rename or delete:");
+    ui_printf("%s/\n", path);
+}
+
+// Updates and DLC need the game itself on the console first.
+static bool refuse_not_installed(AppEntry *app, const char *head) {
+    if (app->content_found) return false;
+    explain(app->name, head,
+        "This game isn't on the console, so there's nothing to add this to.\n\n"
+        "Put the game back first: choose \"Install this game from SD card\",\n"
+        "redownload it from the Nintendo eShop, or insert its game card.\n"
+        "Then open VersionForge again.");
+    return true;
+}
+
 static void do_hide_notice(AppEntry *app, bool after_downgrade);
 
 // ---------------------------------------------------------------------------
@@ -152,6 +232,15 @@ static bool run_launch_fix(AppEntry *app) {
 }
 
 static void do_downgrade(AppEntry *app) {
+    if (!app->has_update) {
+        explain(app->name, "Downgrade / remove update",
+            "No update is installed, so there's nothing to downgrade.\n"
+            "This game is on its original version%s%s%s.\n\n%s",
+            app->display_version[0] ? " (" : "", app->display_version, app->display_version[0] ? ")" : "",
+            app->backup_count > 0 ? "To put a saved update back, choose \"Restore saved update\"."
+                                  : "To install an update from your PC, choose \"Install update from SD card\".");
+        return;
+    }
     if (refuse_host_game(app)) return;
 
     ui_screen(app->name);
@@ -180,6 +269,17 @@ static void do_downgrade(AppEntry *app) {
     ui_format_size(size, size_text, sizeof(size_text));
     ui_format_size(free_space, free_text, sizeof(free_text));
 
+    // Checked first, on its own screen: the summary below already uses all 11 rows.
+    if (size_known && free_known && free_space < size + 16 * 1024 * 1024) {
+        ui_screen(app->name);
+        heading("Not enough free space");
+        ui_error("There isn't enough free space on your SD card to save the update.");
+        ui_printf("It needs %s, but only %s is free.\n\n", size_text, free_text);
+        ui_text("Free up space on the SD card, then try again.");
+        ui_wait_ok();
+        return;
+    }
+
     // At most 11 lines: that's all the console shows above the footer.
     bool blacklisted = blacklist_blocks(&app->blacklist, 0);
     ui_screen(app->name);
@@ -194,20 +294,12 @@ static void do_downgrade(AppEntry *app) {
     else
         ui_text("   3.  The game is allowed to start on 1.0.0 without asking for the update.");
     ui_printf("\n");
-    ui_text("You can put the update back any time with \"Restore update\".");
+    ui_text("You can put the update back any time with \"Restore saved update\".");
     ui_printf("\n");
     ui_warn("Save data from a newer version may not work on 1.0.0.");
     ui_warn("Back up your saves first, for example with JKSV.");
     if (blacklisted)
         ui_warn("Clear its blacklist entry with a blacklist tool, or 1.0.0 won't start.");
-
-    if (size_known && free_known && free_space < size + 16 * 1024 * 1024) {
-        ui_printf("\n");
-        ui_error("There isn't enough free space on your SD card.");
-        ui_printf("It needs %s, but only %s is free.\n", size_text, free_text);
-        ui_wait_ok();
-        return;
-    }
 
     if (!ui_confirm("Downgrade", "Cancel")) return;
 
@@ -256,6 +348,7 @@ static void do_downgrade(AppEntry *app) {
         ui_warn("The game may still ask for the update when you start it.");
         ui_text("Restart your console, then choose \"Let this version start\" here.");
     }
+    warn_code_mod(app->application_id);
     ui_wait_ok();
 
     // Asked on its own screen: the result above already fills most of the console's 11 rows.
@@ -265,16 +358,28 @@ static void do_downgrade(AppEntry *app) {
 }
 
 static void do_restore(AppEntry *app) {
-    if (refuse_host_game(app)) return;
+    if (refuse_not_installed(app, "Restore saved update")) return;
+    if (app->has_update) {
+        explain(app->name, "Restore saved update",
+            "An update (%s) is installed now, so a saved one can't go on top of it.\n\n"
+            "To switch to a saved update, first choose \"Downgrade / remove update\"\n"
+            "(it saves the installed update too), then \"Restore saved update\".",
+            app->display_version[0] ? app->display_version : "unknown version");
+        return;
+    }
 
     static UpdateList backups;
     content_list_backups(app->application_id, &backups);
     if (backups.count == 0) {
-        ui_screen(app->name);
-        ui_error("There are no saved updates for this game on your SD card.");
-        ui_wait_ok();
+        explain(app->name, "Restore saved update",
+            "There are no saved updates for this game on your SD card.\n\n"
+            "VersionForge saves an update when you downgrade the game. They're kept in\n"
+            BACKUP_BASE_PATH "/%016lX <game name>/.\n\n"
+            "To install an update from your PC, choose \"Install update from SD card\".",
+            app->application_id);
         return;
     }
+    if (refuse_host_game(app)) return;
 
     int idx = pick_update(app->name, "Which update should be restored?", &backups);
     if (idx < 0) return;
@@ -311,76 +416,237 @@ static void do_restore(AppEntry *app) {
         ui_error_code(rc);
     } else {
         ui_printf(COLOR_GREEN "Done! The game is on version %s again." COLOR_RESET "\n", ver);
+        warn_code_mod(app->application_id);
     }
     ui_wait_ok();
 }
 
-static void do_install(AppEntry *app) {
-    if (refuse_host_game(app)) return;
+// app is NULL when installing a whole game the console doesn't have yet.
+// Returns the game's ID when a game was installed, else 0.
+static u64 do_install(AppEntry *app, UpdateKind kind) {
+    const char *what = kind == UPDATE_KIND_DLC ? "DLC" : kind == UPDATE_KIND_GAME ? "game" : "update";
+    const char *title = app ? app->name : "Install a game";
+    u64 application_id = app ? app->application_id : 0;
+    static char text[96];
+
+    if (app && kind != UPDATE_KIND_GAME &&
+        refuse_not_installed(app, kind == UPDATE_KIND_DLC ? "Install DLC from SD card" : "Install update from SD card"))
+        return 0;
+    if (app && kind == UPDATE_KIND_GAME && app->base_installed) {
+        NcmContentMetaKey key;
+        NcmStorageId storage = NcmStorageId_SdCard;
+        content_get_latest_key(application_id, &key, &storage);
+        explain(title, "Install this game from SD card",
+            "This game is already installed in %s, so there's nothing to install.\n\n"
+            "To add its update or DLC, choose \"Install update from SD card\" or\n"
+            "\"Install DLC from SD card\".", storage_name(storage));
+        return 0;
+    }
 
     const UpdateSource *sources[MAX_UPDATE_SOURCES];
-    int count = update_files_for(app->application_id, sources, MAX_UPDATE_SOURCES);
-    if (count == 0) return;
+    int count = update_files_for(application_id, kind, sources, MAX_UPDATE_SOURCES);
+    if (count == 0) {
+        explain_no_files(title, kind, application_id);
+        return 0;
+    }
+    if (app && refuse_host_game(app)) return 0;
 
     int idx = 0;
     if (count > 1) {
         const char *items[MAX_UPDATE_SOURCES];
         for (int i = 0; i < count; i++) items[i] = sources[i]->label;
+        snprintf(text, sizeof(text), "Which %s should be installed?", what);
         Menu m = {
-            .title = app->name, .items = items, .count = count,
-            .info = text_info, .ctx = (void *)"Which update should be installed?",
+            .title = title, .items = items, .count = count,
+            .info = text_info, .ctx = text,
             .hints = BTN_A " Select      " BTN_B " Cancel",
         };
-        if (menu_run(&m) != HidNpadButton_A) return;
+        if (menu_run(&m) != HidNpadButton_A) return 0;
         idx = m.sel;
     }
     const UpdateSource *src = sources[idx];
 
-    ui_screen(app->name);
-    heading("Install this update?");
+    ui_screen(title);
+    snprintf(text, sizeof(text), "Install this %s?", what);
+    heading(text);
     ui_set_tabs(UI_TABS_LABEL);
     ui_printf("%s\t%s\n", src->is_nsp ? "File" : "Folder", src->label);
     ui_set_tabs(NULL);
     ui_printf("\n");
-    ui_text("The update is installed from your SD card, like a normal update.");
+    ui_printf("The %s is installed from your SD card, like a normal download.\n", what);
     ui_text("The copy on your SD card is kept. You can delete it afterwards.");
-    if (!ui_confirm("Install", "Cancel")) return;
+    if (app && kind == UPDATE_KIND_UPDATE && app->has_update) {
+        ui_printf("\n");
+        ui_printf("Update %s is installed now. If this one is newer, it replaces it.\n",
+            app->display_version[0] ? app->display_version : "");
+    }
+    ui_printf("\n");
+    ui_warn("Only install games and DLC you own. Don't use VersionForge for piracy.");
+    if (!ui_confirm("Install", "Cancel")) return 0;
 
-    ui_screen(app->name);
-    heading("Installing the update");
+    ui_screen(title);
+    snprintf(text, sizeof(text), "Installing the %s", what);
+    heading(text);
     ui_footer(COLOR_MUTED "Please don't close VersionForge or turn off the console.", NULL);
 
     static InstallResult res;
     ui_step_start(INSTALL_STEP_LABEL);
-    Result rc = content_install_update(app->application_id, src, &res);
+    Result rc = content_install_update(application_id, src, false, &res);
     ui_step_done(INSTALL_STEP_LABEL, R_SUCCEEDED(rc));
-    app_entry_refresh(app);
+
+    // A refused ticket isn't the end when the console already has the license (bought on an
+    // account here, or its virtual game card loaded here): the files can go in without it.
+    bool skipped = false;
+    if (res.ticket_failed) {
+        ui_printf("\n");
+        ui_error("The console didn't accept the ticket (.tik file) in these files.");
+        ui_text("If you own this on an account on this console, the license is already here,");
+        ui_text("and the files can be installed without the ticket.");
+        ui_warn("Without that license it won't start until you redownload it from the eShop.");
+        ui_warn("Only do this for games and DLC you own.");
+        ui_error_code(rc);
+        if (!ui_confirm("Install without it", "Cancel")) return 0;
+
+        ui_screen(title);
+        heading(text);
+        ui_footer(COLOR_MUTED "Please don't close VersionForge or turn off the console.", NULL);
+        ui_step_start(INSTALL_STEP_LABEL);
+        rc = content_install_update(application_id, src, true, &res);
+        ui_step_done(INSTALL_STEP_LABEL, R_SUCCEEDED(rc));
+        skipped = true;
+    }
+    if (app) app_entry_refresh(app);
+    else if (R_SUCCEEDED(rc)) app_list_get(&g_apps);
 
     ui_printf("\n");
     if (rc == CONTENT_RC_NO_SPACE) {
-        ui_error("There isn't enough free space to install the update.");
+        ui_error("There isn't enough free space to install it.");
         ui_printf("Free up space in %s and try again.\n", storage_name(res.entry.storage));
     } else if (rc == CONTENT_RC_WRONG_GAME) {
-        ui_error("This isn't an update for this game, so nothing was installed.");
+        ui_error(!app ? "This isn't a game, so nothing was installed."
+                 : kind == UPDATE_KIND_GAME ? "These files are a different game, so nothing was installed."
+                 : "This doesn't belong to this game, so nothing was installed.");
+        ui_printf("Check which file you copied to %s/.\n", kind_folder(kind));
+    } else if (rc == CONTENT_RC_ALREADY_INSTALLED) {
+        if (kind == UPDATE_KIND_UPDATE) ui_text("This update, or a newer one, is already installed.");
+        else ui_printf("This %s is already installed.\n", what);
+    } else if (rc == CONTENT_RC_COMPRESSED) {
+        ui_error("These files are compressed (.ncz, from an .nsz), so nothing was installed.");
+        ui_text("On your PC, unpack the .nsz with the nsz tool (nsz -D \"file.nsz\"), then");
+        ui_printf("copy the .nsp it makes to %s/.\n", kind_folder(kind));
     } else if (rc == CONTENT_RC_MISSING_FILE) {
-        ui_error("A file of the update is missing:");
+        ui_error("A file is missing, so nothing was installed:");
         ui_printf("%s\n", res.missing);
-        ui_text("Copy the update's whole folder or .nsp file again. .nsz files don't work.");
+        ui_printf("Copy the whole folder or .nsp file to %s/ again.\n", kind_folder(kind));
+    } else if (res.meta_failed) {
+        ui_error("VersionForge couldn't read the .cnmt.nca file, so nothing was installed.");
+        ui_printf("Copy the files to %s/ again, then try again.\n", kind_folder(kind));
+        ui_error_code(rc);
+    } else if (res.record_failed) {
+        ui_error("The console's game list didn't take it, so the install was undone.");
+        ui_text("Restart the console and try again.");
+        ui_error_code(rc);
     } else if (res.ticket_failed) {
-        ui_error("The console didn't accept the update's ticket (.tik file).");
-        ui_text("Nothing was installed.");
+        ui_error("The console didn't accept the ticket (.tik file), so nothing was installed.");
+        if (kind != UPDATE_KIND_UPDATE) ui_text("A ticket from another console or account can't be used here.");
         ui_error_code(rc);
     } else if (R_FAILED(rc)) {
-        ui_error("The update couldn't be installed.");
+        snprintf(text, sizeof(text), "The %s couldn't be installed.", what);
+        ui_error(text);
         ui_error_code(rc);
-    } else {
+    } else if (kind == UPDATE_KIND_UPDATE) {
         char ver[32];
         format_version(&res.entry, ver, sizeof(ver));
         ui_printf(COLOR_GREEN "Done! The game is on version %s now." COLOR_RESET "\n", ver);
-        if (res.ticket_unchecked) {
-            ui_warn("VersionForge couldn't check the update's ticket.");
-            ui_text("If the game shows an error when it starts, downgrade it here again.");
-        }
+    } else {
+        ui_printf(COLOR_GREEN "Done! The %s is installed." COLOR_RESET "\n", what);
+        if (kind == UPDATE_KIND_GAME) ui_text("It's on your HOME menu and in VersionForge's game list.");
+    }
+    if (R_SUCCEEDED(rc) && res.replaced > 0)
+        ui_text("The older version was removed.");
+    if (R_SUCCEEDED(rc) && res.replace_failed)
+        ui_warn(kind == UPDATE_KIND_UPDATE ? "The old update is still there: remove it with \"Downgrade / remove update\"."
+                                           : "The older version is still installed next to it.");
+    if (R_SUCCEEDED(rc) && skipped)
+        ui_note("Installed without its ticket. If it won't start, redownload it from the eShop.");
+    if (R_SUCCEEDED(rc) && res.ticket_unchecked) {
+        ui_warn("VersionForge couldn't check the ticket.");
+        ui_text(kind == UPDATE_KIND_UPDATE ? "If the game shows an error when it starts, downgrade it here again."
+                                           : "If it doesn't work, the console is missing its ticket.");
+    }
+    if (R_SUCCEEDED(rc) && kind == UPDATE_KIND_UPDATE) warn_code_mod(application_id);
+    ui_wait_ok();
+    return R_SUCCEEDED(rc) && kind == UPDATE_KIND_GAME ? res.entry.key.id : 0;
+}
+
+// Copies the game's installed DLC to DLC_FILES_PATH, where "Install DLC from SD card" finds it.
+static void do_save_dlc(AppEntry *app) {
+    static UpdateList dlc;
+    content_list_dlc(app->application_id, &dlc);
+    if (dlc.count == 0) {
+        explain(app->name, "Save DLC to SD card",
+            "No DLC for this game is installed on the console, so there's nothing to save.\n\n"
+            "To install DLC copied from your PC, choose \"Install DLC from SD card\".");
+        return;
+    }
+
+    u64 total = 0, free_space = 0;
+    for (int i = 0; i < dlc.count; i++) {
+        u64 size = 0;
+        content_update_size(&dlc.entries[i], &size);
+        total += size;
+    }
+    char size_text[32], free_text[32];
+    ui_format_size(total, size_text, sizeof(size_text));
+    if (R_SUCCEEDED(content_sd_free_space(&free_space)) && free_space < total + 16 * 1024 * 1024) {
+        ui_format_size(free_space, free_text, sizeof(free_text));
+        explain(app->name, "Not enough free space",
+            "There isn't enough free space on your SD card to save the DLC.\n"
+            "It needs %s, but only %s is free.\n\n"
+            "Free up space on the SD card, then try again.", size_text, free_text);
+        return;
+    }
+
+    ui_screen(app->name);
+    heading("Save DLC to SD card?");
+    ui_printf("%d DLC " COLOR_MUTED "(%s)" COLOR_RESET " %s copied to " DLC_FILES_PATH "/,\n",
+        dlc.count, size_text, dlc.count == 1 ? "is" : "are");
+    ui_text("one folder each. The DLC stays installed.");
+    ui_printf("\n");
+    ui_text("To put it back later, choose \"Install DLC from SD card\".");
+    ui_note("The console keeps the DLC's license, so the copy reinstalls on this console.");
+    ui_note("No ticket is copied, so it won't work on another console.");
+    if (!ui_confirm("Save", "Cancel")) return;
+
+    ui_screen(app->name);
+    heading("Saving the DLC");
+    ui_footer(COLOR_MUTED "Please don't close VersionForge or turn off the console.", NULL);
+    ui_step_start(SAVE_DLC_STEP_LABEL);
+    u64 done = 0;
+    int saved = 0, already = 0;
+    Result rc = 0;
+    for (int i = 0; i < dlc.count && R_SUCCEEDED(rc); i++) {
+        Result one = content_save_dlc(&dlc.entries[i], &done, total);
+        if (one == CONTENT_RC_ALREADY_SAVED) already++;
+        else if (R_SUCCEEDED(one)) saved++;
+        else rc = one;
+    }
+    ui_step_done(SAVE_DLC_STEP_LABEL, R_SUCCEEDED(rc));
+
+    // The new folders count as DLC files now.
+    update_files_scan();
+    app_entry_refresh(app);
+
+    ui_printf("\n");
+    if (R_FAILED(rc)) {
+        ui_error("Not all of the DLC could be saved.");
+        ui_text("Check that your SD card has free space and is working, then try again.");
+        ui_error_code(rc);
+    } else {
+        ui_printf(COLOR_GREEN "Done! %d DLC saved to " DLC_FILES_PATH "/." COLOR_RESET "\n", saved);
+        if (already > 0) ui_printf("%d DLC %s already there, so %s skipped.\n", already,
+            already == 1 ? "was" : "were", already == 1 ? "it was" : "they were");
+        ui_text("To reinstall it later, choose \"Install DLC from SD card\".");
     }
     ui_wait_ok();
 }
@@ -388,12 +654,22 @@ static void do_install(AppEntry *app) {
 static void do_launch_fix(AppEntry *app) {
     ui_screen(app->name);
     heading("Let this version start");
-    ui_text("This game was played with a newer update on this console, so the");
-    ui_text("console now asks for that update before the game can start.");
-    ui_printf("\n");
-    ui_text("VersionForge can clear that, so the installed version starts normally.");
-    ui_note("Playing with the newer update again brings the prompt back.");
-    if (!ui_confirm("Allow it", "Cancel")) return;
+    if (app_needs_launch_fix(app)) {
+        ui_text("This game was played with a newer update on this console, so the");
+        ui_text("console now asks for that update before the game can start.");
+        ui_printf("\n");
+        ui_text("VersionForge can clear that, so the installed version starts normally.");
+        ui_note("Playing with the newer update again brings the prompt back.");
+        if (!ui_confirm("Allow it", "Cancel")) return;
+    } else {
+        // The console's value can't always be read, so clearing it is still offered.
+        ui_text("The console isn't asking for a newer update before this game starts,");
+        ui_text("so there's nothing to clear.");
+        ui_printf("\n");
+        ui_text("If the game still says an update is required, restart the console.");
+        ui_text("If it keeps asking, come back here and press A to clear it anyway.");
+        if (!ui_confirm("Clear it anyway", "Back")) return;
+    }
 
     ui_screen(app->name);
     heading("Let this version start");
@@ -421,6 +697,16 @@ static void blacklist_text(const BlacklistEntry *bl, char *out, size_t out_size)
 
 // after_downgrade: asked right after a downgrade instead of picked from the game's menu.
 static void do_hide_notice(AppEntry *app, bool after_downgrade) {
+    if (!app_update_offered(app)) {
+        explain(app->name, "Hide the update notice", "%s\n\n"
+            "If a notice still shows when the game starts, restart the console and\n"
+            "open VersionForge again.",
+            app->list_found ? "The console doesn't know of an update newer than the installed one,\n"
+                              "so there's no update notice to hide."
+                            : "This game isn't in the console's version list, so there's no update\n"
+                              "notice to hide.");
+        return;
+    }
     ui_screen(app->name);
     heading(after_downgrade ? "Also hide the update notice?" : "Hide the update notice?");
     ui_printf("When this game starts, the console offers update %u, because Nintendo's\n",
@@ -468,14 +754,37 @@ static void print_blacklist_line(const BlacklistEntry *bl) {
     }
 }
 
-// Two lines: the console shows only 11 rows of text, so the game screen has little room.
-static void explain_blacklist(const BlacklistEntry *bl) {
-    if (bl->required_version > 0)
-        ui_printf("Nintendo's blacklist blocks this game below update %ld, and VersionForge\n",
-            bl->required_version >> 16);
-    else
-        ui_text("Nintendo's blacklist blocks this game, and VersionForge");
-    ui_text("can't change that. Clear the entry with a blacklist tool so 1.0.0 starts.");
+// One line however many there are, so the details screen fits the console's 11 rows.
+static void print_versions(const char *label, const UpdateList *list, bool with_storage) {
+    if (list->count == 0) {
+        ui_printf("%s\tnone\n", label);
+        return;
+    }
+    char ver[32];
+    format_version(&list->entries[0], ver, sizeof(ver));
+    if (list->count == 1) {
+        if (with_storage)
+            ui_printf("%s\t%s " COLOR_MUTED "(v%u, %s)" COLOR_RESET "\n", label, ver,
+                list->entries[0].key.version, storage_name(list->entries[0].storage));
+        else
+            ui_printf("%s\t%s " COLOR_MUTED "(v%u)" COLOR_RESET "\n", label, ver, list->entries[0].key.version);
+        return;
+    }
+    char all[128] = "";
+    for (int i = 0; i < list->count; i++) {
+        format_version(&list->entries[i], ver, sizeof(ver));
+        size_t len = strlen(all);
+        snprintf(all + len, sizeof(all) - len, "%s%s", i ? ", " : "", ver);
+    }
+    ui_printf("%s\t%s\n", label, all);
+}
+
+// Game cards need no ticket: their files aren't locked to an account.
+static const char *ticket_word(u8 ticket, bool game_card) {
+    return ticket == TICKET_PERSONALIZED ? "yes (account)"
+         : ticket == TICKET_COMMON       ? "yes"
+         : game_card                     ? "not needed (card)"
+         : "none";
 }
 
 static void do_details(AppEntry *app) {
@@ -488,36 +797,22 @@ static void do_details(AppEntry *app) {
     content_list_backups(app->application_id, &backups);
     LaunchStatus ls;
     launch_status_get(app->application_id, &ls);
+    TicketStatus tickets;
+    Result tickets_rc = content_ticket_status(app->application_id, &tickets);
 
     // No heading: the console shows 11 rows, and these 11 lines fill them.
     ui_screen(app->name);
     ui_set_tabs(UI_TABS_LABEL);
-    ui_printf("Title ID\t%016lX\n", app->application_id);
+    // The IDs files for this game carry in their tickets and names. DLC: the game's ID
+    // + 0x1000 + its number, so they all start the same.
+    ui_printf("Title IDs\tgame %016lX, update %016lX, DLC %013lXxxx\n", app->application_id,
+        patch_id_for(app->application_id), (app->application_id + 0x1000) >> 12);
     ui_printf("Version\t%s\n", app->display_version[0] ? app->display_version : "unknown");
 
-    if (updates.count == 0) {
-        ui_printf("Installed update\tnone\n");
-    } else {
-        for (int i = 0; i < updates.count; i++) {
-            char ver[32];
-            format_version(&updates.entries[i], ver, sizeof(ver));
-            ui_printf("%s\t%s " COLOR_MUTED "(v%u, %s)" COLOR_RESET "\n", i ? "" : "Installed update",
-                ver, updates.entries[i].key.version, storage_name(updates.entries[i].storage));
-        }
-    }
+    print_versions(updates.count > 1 ? "Installed updates" : "Installed update", &updates, true);
+    print_versions("Saved updates", &backups, false);
 
-    if (backups.count == 0) {
-        ui_printf("Saved updates\tnone\n");
-    } else {
-        for (int i = 0; i < backups.count; i++) {
-            char ver[32];
-            format_version(&backups.entries[i], ver, sizeof(ver));
-            ui_printf("%s\t%s " COLOR_MUTED "(v%u)" COLOR_RESET "\n", i ? "" : "Saved updates",
-                ver, backups.entries[i].key.version);
-        }
-    }
-
-    ui_printf("\n");
+    // No blank line here: with the tickets line, these can take all 11 rows.
     if (R_SUCCEEDED(ls.check_rc))
         ui_printf("Start check\t" COLOR_GREEN "OK" COLOR_RESET "\n");
     else
@@ -552,11 +847,18 @@ static void do_details(AppEntry *app) {
     else
         ui_printf("Game files\t" COLOR_YELLOW "not found" COLOR_RESET "\n");
 
-    if (!app->name_found) {
-        Result rc = app->lookup_rc[LOOKUP_NS_STORAGE];
-        ui_printf("Name lookup\t" COLOR_MUTED "failed (%04u-%04u)" COLOR_RESET "\n",
-            2000 + R_MODULE(rc), R_DESCRIPTION(rc));
-    }
+    if (R_FAILED(tickets_rc))
+        ui_printf("Tickets\t" COLOR_MUTED "couldn't be read (%04u-%04u)" COLOR_RESET "\n",
+            2000 + R_MODULE(tickets_rc), R_DESCRIPTION(tickets_rc));
+    else
+        ui_printf("Tickets\tgame %s, update %s, %d DLC\n",
+            ticket_word(tickets.game, app->on_game_card), ticket_word(tickets.update, false), tickets.dlc);
+
+    // Only the title ID could be shown: say how to give the game a name.
+    char id_text[17];
+    snprintf(id_text, sizeof(id_text), "%016lX", app->application_id);
+    if (!strcmp(app->name, id_text))
+        ui_printf("Name\t" COLOR_YELLOW "unknown." COLOR_RESET " Add \"%s Name\" to VersionForge/known_games.txt\n", id_text);
     ui_set_tabs(NULL);
 
     ui_footer(BTN_B " Back", NULL);
@@ -572,112 +874,109 @@ static void do_details(AppEntry *app) {
 // Game screen
 // ---------------------------------------------------------------------------
 
+static void append_count(char *out, size_t size, int n, const char *one, const char *many) {
+    if (n <= 0) return;
+    size_t len = strlen(out);
+    snprintf(out + len, size - len, "%s%d %s", len ? ", " : "", n, n == 1 ? one : many);
+}
+
+// Always two lines, so all nine actions fit below it in the console's 11 rows.
 // NS's own launch check isn't used here: it keeps failing on downgraded games that start fine
-// once the launch version is reset. The real blockers each have their own status below.
+// once the launch version is reset. The real blockers each have their own status.
 static void game_info(void *ctx) {
     AppEntry *a = ctx;
+    const char *status =
+          a->has_update           ? "Update installed"
+        : !a->content_found       ? COLOR_YELLOW "Not installed, or its game card isn't inserted"
+        : app_needs_launch_fix(a) ? COLOR_YELLOW "Asks for an update before it starts"
+        : app_blacklisted(a)      ? COLOR_YELLOW "Blocked from starting"
+        : a->backup_count > 0     ? COLOR_GREEN "Downgraded, ready to play"
+        : a->on_game_card         ? "Original version, on the game card"
+        : "Original version";
 
-    // Blacklisted at 1.0.0 matters before a downgrade too, not only once it's done.
-    bool blacklisted_original = blacklist_blocks(&a->blacklist, 0);
+    char files[160] = "";
+    if (a->backup_count > 0)
+        snprintf(files, sizeof(files), "saved update%s %s", a->backup_count == 1 ? "" : "s", a->saved_versions);
+    append_count(files, sizeof(files), a->update_file_count, "update file", "update files");
+    append_count(files, sizeof(files), a->dlc_file_count, "DLC file", "DLC files");
+    append_count(files, sizeof(files), a->game_file_count, "game file", "game files");
 
-    ui_set_tabs(UI_TABS_LABEL);
-    ui_printf("Version\t%s\n", a->display_version[0] ? a->display_version : "unknown");
-
-    if (a->has_update)
-        ui_printf("Status\tUpdate installed\n");
-    else if (!a->content_found)
-        ui_printf("Status\t" COLOR_YELLOW "Game files not found" COLOR_RESET "\n");
-    else if (app_needs_launch_fix(a))
-        ui_printf("Status\t" COLOR_YELLOW "Asks for an update before it starts" COLOR_RESET "\n");
-    else if (app_blacklisted(a))
-        ui_printf("Status\t" COLOR_YELLOW "Blocked by Nintendo's blacklist" COLOR_RESET "\n");
-    else if (a->backup_count > 0)
-        ui_printf("Status\t" COLOR_GREEN "Downgraded, ready to play" COLOR_RESET "\n");
-    else
-        ui_printf("Status\tOriginal version\n");
-
+    char blacklist[112] = "";
     if (a->blacklist.listed) {
         char text[80];
         blacklist_text(&a->blacklist, text, sizeof(text));
-        ui_printf("Nintendo blacklist\t" COLOR_YELLOW "%s" COLOR_RESET "\n", text);
+        snprintf(blacklist, sizeof(blacklist), "   " COLOR_YELLOW "Blacklist: %s", text);
     }
-    if (a->backup_count > 0)
-        ui_printf("Saved updates\t%d on your SD card\n", a->backup_count);
-    if (a->update_file_count > 0 && !a->has_update)
-        ui_printf("Update files\t%d from your PC\n", a->update_file_count);
-    ui_set_tabs(NULL);
-    ui_printf("\n");
 
-    if (!a->content_found) {
-        ui_text("VersionForge can't find this game in system memory, on the SD card or");
-        ui_text("on a game card, so there's nothing it can change.");
-        ui_note("Game card? Insert it and open VersionForge again.");
-        ui_note("Archived? Download the game again first.");
-        ui_printf("\n");
-    } else if (blacklisted_original) {
-        explain_blacklist(&a->blacklist);
-        ui_printf("\n");
-    } else if (!a->has_update && a->backup_count == 0 && a->update_file_count == 0) {
-        ui_note("No update is installed, so there's nothing to downgrade.");
-        ui_note("To install an update from your PC, copy its .nsp file or unzipped");
-        ui_note("folder to " UPDATE_FILES_PATH "/ and open VersionForge again.");
-        ui_printf("\n");
-    }
+    ui_set_tabs(UI_TABS_LABEL);
+    ui_printf("Version\t%s   %s%s" COLOR_RESET "\n", a->display_version[0] ? a->display_version : "unknown",
+        status, blacklist);
+    ui_printf("On your SD card\t%s\n", files[0] ? files : COLOR_MUTED "nothing for this game" COLOR_RESET);
+    ui_set_tabs(NULL);
 }
 
-enum { ACT_DOWNGRADE, ACT_RESTORE, ACT_INSTALL, ACT_FIX, ACT_HIDE_NOTICE, ACT_DETAILS };
+enum {
+    ACT_DOWNGRADE, ACT_RESTORE, ACT_INSTALL, ACT_INSTALL_DLC, ACT_SAVE_DLC, ACT_INSTALL_GAME,
+    ACT_FIX, ACT_HIDE_NOTICE, ACT_DETAILS, ACT_COUNT
+};
 
+static const char *const action_names[ACT_COUNT] = {
+    "Downgrade / remove update",
+    "Restore saved update",
+    "Install update from SD card",
+    "Install DLC from SD card",
+    "Save DLC to SD card",
+    "Install this game from SD card",
+    "Let this version start",
+    "Hide the update notice",
+    "Details",
+};
+
+// Every action is always listed. The ones that can't run right now are greyed out, and
+// picking one explains why and what to do.
 static void show_game(AppEntry *app) {
+    static char labels[ACT_COUNT][160];
     int sel = 0;
 
     while (appletMainLoop()) {
-        const char *items[6];
-        int actions[6];
-        int count = 0;
-        static char restore_label[64];
-
-        if (app->has_update) {
-            items[count] = "Downgrade to 1.0.0";
-            actions[count++] = ACT_DOWNGRADE;
-        } else if (app->backup_count > 0) {
-            static UpdateList backups;
-            content_list_backups(app->application_id, &backups);
-            char ver[32] = "";
-            if (backups.count == 1) format_version(&backups.entries[0], ver, sizeof(ver));
-            if (ver[0]) snprintf(restore_label, sizeof(restore_label), "Restore update %s", ver);
-            else snprintf(restore_label, sizeof(restore_label), "Restore an update");
-            items[count] = restore_label;
-            actions[count++] = ACT_RESTORE;
+        bool ready[ACT_COUNT] = {
+            [ACT_DOWNGRADE]    = app->has_update,
+            [ACT_RESTORE]      = app->backup_count > 0 && !app->has_update && app->content_found,
+            [ACT_INSTALL]      = app->update_file_count > 0 && app->content_found,
+            [ACT_INSTALL_DLC]  = app->dlc_file_count > 0 && app->content_found,
+            [ACT_SAVE_DLC]     = app->dlc_installed > 0,
+            [ACT_INSTALL_GAME] = app->game_file_count > 0 && !app->base_installed,
+            [ACT_FIX]          = app_needs_launch_fix(app),
+            [ACT_HIDE_NOTICE]  = app_update_offered(app),
+            [ACT_DETAILS]      = true,
+        };
+        const char *items[ACT_COUNT];
+        for (int i = 0; i < ACT_COUNT; i++) {
+            snprintf(labels[i], sizeof(labels[i]), "%s%s", ready[i] ? "" : COLOR_MUTED, action_names[i]);
+            items[i] = labels[i];
         }
-        if (!app->has_update && app->update_file_count > 0) {
-            items[count] = "Install update from SD card";
-            actions[count++] = ACT_INSTALL;
-        }
-        if (app_needs_launch_fix(app)) {
-            items[count] = "Let this version start";
-            actions[count++] = ACT_FIX;
-        }
-        if (app_update_offered(app) && !app->has_update) {
-            items[count] = "Hide the update notice";
-            actions[count++] = ACT_HIDE_NOTICE;
-        }
-        items[count] = "Details";
-        actions[count++] = ACT_DETAILS;
+        // Every saved version, on the full-width row (the info line above can run out of room).
+        if (app->saved_versions[0])
+            snprintf(labels[ACT_RESTORE], sizeof(labels[ACT_RESTORE]), "%s%s " COLOR_MUTED "(%s)",
+                ready[ACT_RESTORE] ? "" : COLOR_MUTED, action_names[ACT_RESTORE], app->saved_versions);
 
         Menu m = {
-            .title = app->name, .items = items, .count = count, .sel = sel,
+            .title = app->name, .items = items, .count = ACT_COUNT, .sel = sel,
             .info = game_info, .ctx = app,
             .hints = BTN_A " Select      " BTN_B " Back",
         };
         if (menu_run(&m) != HidNpadButton_A) return;
         sel = m.sel;
 
-        switch (actions[m.sel]) {
-            case ACT_DOWNGRADE: do_downgrade(app); sel = 0; break;
-            case ACT_RESTORE: do_restore(app); sel = 0; break;
-            case ACT_INSTALL: do_install(app); sel = 0; break;
-            case ACT_FIX: do_launch_fix(app); sel = 0; break;
-            case ACT_HIDE_NOTICE: do_hide_notice(app, false); sel = 0; break;
+        switch (m.sel) {
+            case ACT_DOWNGRADE: do_downgrade(app); break;
+            case ACT_RESTORE: do_restore(app); break;
+            case ACT_INSTALL: do_install(app, UPDATE_KIND_UPDATE); break;
+            case ACT_INSTALL_DLC: do_install(app, UPDATE_KIND_DLC); break;
+            case ACT_SAVE_DLC: do_save_dlc(app); break;
+            case ACT_INSTALL_GAME: do_install(app, UPDATE_KIND_GAME); break;
+            case ACT_FIX: do_launch_fix(app); break;
+            case ACT_HIDE_NOTICE: do_hide_notice(app, false); break;
             case ACT_DETAILS: do_details(app); break;
         }
     }
@@ -689,7 +988,7 @@ static void show_game(AppEntry *app) {
 
 static const char *list_status(const AppEntry *a) {
     if (a->has_update) return COLOR_MUTED "Update installed";
-    if (!a->content_found) return COLOR_YELLOW "Files not found";
+    if (!a->content_found) return COLOR_MUTED "Not installed";
     if (app_needs_launch_fix(a)) return COLOR_YELLOW "Asks for update";
     if (app_blacklisted(a)) return COLOR_YELLOW "Blacklisted";
     if (a->backup_count > 0) return COLOR_GREEN "Downgraded";
@@ -698,6 +997,12 @@ static const char *list_status(const AppEntry *a) {
 
 static void list_header(void *ctx) {
     (void)ctx;
+    if (g_apps.count == 0) {
+        ui_text("No games are installed.");
+        ui_text("To install one, copy its .nsp file or unzipped folder to");
+        ui_text(GAME_FILES_PATH "/ on your SD card, open VersionForge again and press X.");
+        return;
+    }
     ui_set_tabs(UI_TABS_GAMES);
     ui_printf(COLOR_MUTED "Game\tVersion\tStatus" COLOR_RESET "\n");
     ui_set_tabs(NULL);
@@ -711,13 +1016,11 @@ static void show_about(void) {
     ui_printf("\n");
     ui_set_tabs(UI_TABS_LABEL);
     ui_printf("Saved updates\t" COLOR_MUTED BACKUP_BASE_PATH "/" COLOR_RESET "\n");
-    ui_printf("Updates from a PC\t" COLOR_MUTED UPDATE_FILES_PATH "/" COLOR_RESET "\n");
+    ui_printf("Files from a PC\t" COLOR_MUTED APP_DATA_PATH "/updates/, dlc/, games/" COLOR_RESET "\n");
     ui_set_tabs(NULL);
     ui_printf("\n");
-    ui_text("Credits");
-    ui_note("   stb_truetype by Sean Barrett (public domain)");
-    ui_note("   Launch version reset based on reset-launch-version by cainan-c (MIT)");
-    ui_note("   Built with ounce-devkit and libnx");
+    ui_note("Credits: stb_truetype by Sean Barrett (public domain), launch version reset");
+    ui_note("from reset-launch-version by cainan-c (MIT), ounce-devkit and libnx.");
     ui_wait_ok();
 }
 
@@ -737,15 +1040,26 @@ static void show_home(void) {
         Menu m = {
             .title = "Your games", .items = items, .count = g_apps.count, .sel = sel,
             .tabs = UI_TABS_GAMES, .info = list_header,
-            .hints = BTN_A " Open      " BTN_Y " About      " BTN_PLUS " Exit",
-            .buttons = HidNpadButton_Plus | HidNpadButton_Y,
+            .hints = BTN_A " Open      " BTN_X " Install a game      " BTN_Y " About      " BTN_PLUS " Exit",
+            .buttons = HidNpadButton_Plus | HidNpadButton_X | HidNpadButton_Y,
         };
         u64 btn = menu_run(&m);
         sel = m.sel;
 
-        if (btn == HidNpadButton_A) show_game(&g_apps.entries[sel]);
-        else if (btn == HidNpadButton_Y) show_about();
-        else return;
+        if (btn == HidNpadButton_A) {
+            if (g_apps.count > 0) show_game(&g_apps.entries[sel]);
+        } else if (btn == HidNpadButton_X) {
+            // A new game re-reads and re-sorts the list: select it, or keep the same game selected.
+            u64 keep = g_apps.count > 0 ? g_apps.entries[sel].application_id : 0;
+            u64 added = do_install(NULL, UPDATE_KIND_GAME);
+            if (added) keep = added;
+            for (int i = 0; i < g_apps.count; i++)
+                if (g_apps.entries[i].application_id == keep) sel = i;
+        } else if (btn == HidNpadButton_Y) {
+            show_about();
+        } else {
+            return;
+        }
     }
 }
 
@@ -807,16 +1121,13 @@ int main(int argc, char *argv[]) {
     content_migrate_backups();
     update_files_scan();
     rc = app_list_get(&g_apps);
-    if (R_FAILED(rc) || g_apps.count == 0) {
+    if (R_FAILED(rc)) {
         ui_screen(NULL);
-        if (R_FAILED(rc)) {
-            ui_error("VersionForge couldn't list your games.");
-            ui_error_code(rc);
-        } else {
-            ui_text("No games are installed.");
-        }
+        ui_error("VersionForge couldn't list your games.");
+        ui_error_code(rc);
         ui_wait_ok();
     } else {
+        // Shown even with no games, so one can be installed with X.
         show_home();
     }
 

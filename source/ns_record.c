@@ -79,13 +79,51 @@ static Result remove_key(Service *srv, u64 application_id, const NcmContentMetaK
     return replace_record(srv, application_id, g_old_recs, count, g_new_recs, kept);
 }
 
+// Whether the console's game list has this game at all (archived games have an empty record).
+static Result find_game(u64 application_id, bool *found) {
+    static NsApplicationRecord recs[64];
+    *found = false;
+    for (s32 offset = 0;;) {
+        s32 n = 0;
+        Result rc = nsListApplicationRecord(recs, 64, offset, &n);
+        if (R_FAILED(rc)) return rc;
+        if (n <= 0) return 0;
+        for (s32 i = 0; i < n; i++) {
+            if (recs[i].application_id == application_id) {
+                *found = true;
+                return 0;
+            }
+        }
+        offset += n;
+    }
+}
+
 static Result add_key(Service *srv, u64 application_id, const NcmContentMetaKey *key, NcmStorageId storage) {
     s32 count = 0;
     Result rc = list_records(srv, application_id, g_old_recs, &count);
-    if (R_FAILED(rc)) return rc;
+    if (R_FAILED(rc) || count == 0) {
+        // Only a game the console doesn't know, or an empty (archived) record, gets a new
+        // record. A record that exists but can't be read is never replaced.
+        bool known = false;
+        Result find_rc = find_game(application_id, &known);
+        if (R_FAILED(find_rc)) return R_FAILED(rc) ? rc : find_rc;
+        if (known && R_FAILED(rc)) return rc;
+
+        memset(&g_new_recs[0], 0, sizeof(ContentStorageRecord));
+        g_new_recs[0].key = *key;
+        g_new_recs[0].storage_id = (u8)storage;
+        return known ? replace_record(srv, application_id, g_old_recs, 0, g_new_recs, 1)
+                     : push_record(srv, application_id, g_new_recs, 1);
+    }
 
     for (s32 i = 0; i < count; i++) {
-        if (same_key(&g_old_recs[i].key, key)) return 0;
+        if (!same_key(&g_old_recs[i].key, key)) continue;
+        if (g_old_recs[i].storage_id == (u8)storage) return 0;
+        // Same content somewhere else, e.g. a digital copy of a game card game: the record
+        // has to point at the new copy, or the console keeps asking for the card.
+        memcpy(g_new_recs, g_old_recs, count * sizeof(ContentStorageRecord));
+        g_new_recs[i].storage_id = (u8)storage;
+        return replace_record(srv, application_id, g_old_recs, count, g_new_recs, count);
     }
     if (count >= MAX_RECORDS) return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
 

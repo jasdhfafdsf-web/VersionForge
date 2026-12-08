@@ -25,7 +25,12 @@ typedef struct {
     u32 installed_version;     // raw version of the installed update, 0 for the base game
     u32 launch_required;       // console's launch-required version (0 if unknown)
     int backup_count;          // complete update backups on the SD card
-    int update_file_count;     // updates copied from a PC into UPDATE_FILES_PATH
+    char saved_versions[96];   // their versions, newest first, e.g. "1.2.1 / 1.1.2"
+    int update_file_count;     // this game's updates copied from a PC (any of the VersionForge folders)
+    int dlc_file_count;        // its DLC copied from a PC
+    int dlc_installed;         // its DLC installed on the console
+    int game_file_count;       // the game itself copied from a PC
+    bool base_installed;       // the game itself is installed in system memory or on the SD card
     bool content_found;        // game files found in system memory, on the SD card or on a game card
     bool on_game_card;         // the base game is on the inserted game card
     BlacklistEntry blacklist;

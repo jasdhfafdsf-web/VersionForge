@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <switch.h>
@@ -16,19 +17,48 @@
 #define PFS0_ENTRY_SIZE 0x18
 #define MAX_SMALL_FILE 0x10000
 
+#define MAX_SKIPPED 16
+
+#define WHY_NSZ   "It's compressed (.nsz). On your PC, unpack it with the nsz tool\n" \
+                  "(nsz -D \"file.nsz\"), then copy the .nsp it makes instead."
+#define WHY_XCI   "It's a game card image (.xci), which VersionForge can't install.\n" \
+                  "Convert it to an .nsp file on your PC, then copy that instead."
+#define WHY_SPLIT "It's a split file without its archive bit. On a Windows PC, right-click\n" \
+                  "it, choose Properties > Advanced, tick \"Folder is ready for archiving\"."
+#define WHY_BAD   "It isn't a readable .nsp file. Copy it to the SD card again; if that\n" \
+                  "doesn't help, dump or download it again."
+
 static UpdateSource g_sources[MAX_UPDATE_SOURCES];
 static int g_source_count;
+static SkippedFile g_skipped[MAX_SKIPPED];
+static int g_skipped_count;
 
 static bool ends_with(const char *s, const char *suffix) {
     size_t a = strlen(s), b = strlen(suffix);
     return a >= b && strcasecmp(s + a - b, suffix) == 0;
 }
 
-static bool contains_nocase(const char *s, const char *needle) {
-    size_t n = strlen(needle);
-    for (; *s; s++)
-        if (strncasecmp(s, needle, n) == 0) return true;
-    return false;
+// The title ID in a name, e.g. "Game [0100F2C0115B7001].nsp"; the last one in the path wins.
+// Title IDs start with "0" and a non-zero digit: "01" for Switch games, "04" for Switch 2 games.
+// A 32-digit run is a rights ID (title ID first); a longer run glued to hex letters of a word
+// ("Zelda0100...") is read from its end.
+static u64 title_id_from_name(const char *path) {
+    u64 found = 0;
+    const char *p = path;
+    while (*p) {
+        if (!isxdigit((unsigned char)*p)) { p++; continue; }
+        const char *start = p;
+        while (isxdigit((unsigned char)*p)) p++;
+        size_t len = (size_t)(p - start);
+        if (len < 16) continue;
+        const char *id = (len == 16 || len == 32) ? start : start + len - 16;
+        if (id[0] != '0' || id[1] == '0') continue;
+        char hex[17];
+        memcpy(hex, id, 16);
+        hex[16] = '\0';
+        found = strtoull(hex, NULL, 16);
+    }
+    return found;
 }
 
 const SourceFile *update_source_find(const UpdateSource *src, const char *name) {
@@ -94,6 +124,23 @@ static const char *base_name(const char *path) {
     return slash ? slash + 1 : path;
 }
 
+static void add_skipped(const char *path, const char *why) {
+    if (g_skipped_count >= MAX_SKIPPED) return;
+    SkippedFile *k = &g_skipped[g_skipped_count++];
+    snprintf(k->label, sizeof(k->label), "%s", base_name(path));
+    k->title_id = title_id_from_name(path);
+    k->why = why;
+}
+
+// A FAT32 split file is a folder of parts named 00, 01, ... With its archive bit set the
+// console reads it as one file; without it, it shows up as a folder.
+static bool is_split_dir(const char *dir) {
+    char part[648];
+    struct stat st;
+    snprintf(part, sizeof(part), "%s/00", dir);
+    return stat(part, &st) == 0 && S_ISREG(st.st_mode);
+}
+
 // Claims the next free slot; it only counts once finish_source keeps it.
 static UpdateSource *new_source(const char *path, bool is_nsp) {
     if (g_source_count >= MAX_UPDATE_SOURCES) return NULL;
@@ -127,6 +174,7 @@ static void finish_source(UpdateSource *s) {
             for (int i = 0; i < 8; i++) s->title_id = (s->title_id << 8) | rights_id[i];
         free(data);
     }
+    if (!s->title_id) s->title_id = title_id_from_name(s->path);
     g_source_count++;
 }
 
@@ -152,12 +200,13 @@ static void add_nsp(const char *path) {
     UpdateSource *s = new_source(path, true);
     if (!s) return;
     FILE *f = fopen(path, "rb");
-    if (!f) return;
+    if (!f) { add_skipped(path, WHY_BAD); return; }
 
     struct { u32 magic, file_count, string_size, reserved; } hdr;
     if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != PFS0_MAGIC || hdr.file_count == 0 ||
         hdr.file_count > MAX_SOURCE_FILES || hdr.string_size > MAX_SMALL_FILE) {
         fclose(f);
+        add_skipped(path, WHY_BAD);
         return;
     }
 
@@ -200,30 +249,84 @@ static void scan_dir(const char *dir, int depth) {
         if (ent->d_name[0] == '.') continue;
         snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
         if (stat(path, &st) != 0) continue;
-        if (S_ISDIR(st.st_mode) && depth < 2) scan_dir(path, depth + 1);
-        else if (S_ISREG(st.st_mode) && ends_with(ent->d_name, ".nsp")) add_nsp(path);
+        if (S_ISDIR(st.st_mode)) {
+            if (is_split_dir(path)) add_skipped(path, ends_with(ent->d_name, ".nsz") ? WHY_NSZ : WHY_SPLIT);
+            else if (depth < 2) scan_dir(path, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            if (ends_with(ent->d_name, ".nsp")) add_nsp(path);
+            else if (ends_with(ent->d_name, ".nsz")) add_skipped(path, WHY_NSZ);
+            else if (ends_with(ent->d_name, ".xci") || ends_with(ent->d_name, ".xcz")) add_skipped(path, WHY_XCI);
+        }
     }
     closedir(d);
 }
 
 void update_files_scan(void) {
     g_source_count = 0;
+    g_skipped_count = 0;
     mkdir(APP_DATA_PATH, 0755);
     mkdir(UPDATE_FILES_PATH, 0755);
+    mkdir(DLC_FILES_PATH, 0755);
+    mkdir(GAME_FILES_PATH, 0755);
     scan_dir(UPDATE_FILES_PATH, 0);
+    scan_dir(DLC_FILES_PATH, 0);
+    scan_dir(GAME_FILES_PATH, 0);
 }
 
-int update_files_for(u64 application_id, const UpdateSource **out, int max) {
-    u64 patch_id = patch_id_for(application_id);
-    char hex[17];
-    snprintf(hex, sizeof(hex), "%016lX", patch_id);
-
-    // The ticket names the update; without one, the file or folder name has to.
+int update_files_for(u64 application_id, UpdateKind kind, const UpdateSource **out, int max) {
     int n = 0;
     for (int i = 0; i < g_source_count && n < max; i++) {
-        const UpdateSource *s = &g_sources[i];
-        if (s->title_id == patch_id || contains_nocase(s->path, hex))
-            out[n++] = s;
+        u64 id = g_sources[i].title_id;
+        // Game IDs end in 0x0000 or 0x2000-steps: updates add 0x800, DLC 0x1000 and more.
+        // For "Install a game", a source without any ID is offered too; the install checks what it is.
+        bool any_game = id == 0 || (id & 0x1FFF) == 0;
+        bool match = kind == UPDATE_KIND_DLC  ? dlc_belongs_to(id, application_id)
+                   : kind == UPDATE_KIND_GAME ? (application_id ? id == application_id : any_game)
+                   : id == patch_id_for(application_id);
+        if (match) out[n++] = &g_sources[i];
+    }
+    return n;
+}
+
+// "Mario Kart 8 Deluxe [0100152000022000][v0].nsp" -> "Mario Kart 8 Deluxe". False when no
+// name is left, e.g. a folder named only by its title ID.
+static bool name_from_label(const char *label, bool is_file, char *out, size_t size) {
+    snprintf(out, size, "%s", label);
+    char *cut = strpbrk(out, "[(");
+    if (cut) *cut = '\0';
+    else if (is_file && (cut = strrchr(out, '.')) != NULL) *cut = '\0';
+    size_t len = strlen(out);
+    while (len > 0 && strchr(" _-.", out[len - 1])) out[--len] = '\0';
+    return len > 0 && !title_id_from_name(out);
+}
+
+bool update_files_name(u64 application_id, char *out, size_t size) {
+    // The game's own files first, then its update's, then any of its DLC's.
+    const u64 ids[2] = { application_id, patch_id_for(application_id) };
+    for (int pass = 0; pass < 3; pass++) {
+        for (int i = 0; i < g_source_count; i++) {
+            u64 id = g_sources[i].title_id;
+            bool match = pass < 2 ? id == ids[pass] : (id & ~0x1FFFULL) == (application_id & ~0x1FFFULL);
+            if (match && name_from_label(g_sources[i].label, g_sources[i].is_nsp, out, size)) return true;
+        }
+    }
+    for (int i = 0; i < g_skipped_count; i++) {
+        u64 id = g_skipped[i].title_id;
+        if (id && (id & ~0x1FFFULL) == (application_id & ~0x1FFFULL) &&
+            name_from_label(g_skipped[i].label, true, out, size))
+            return true;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+int update_files_skipped(u64 application_id, const SkippedFile **out, int max) {
+    int n = 0;
+    for (int i = 0; i < g_skipped_count && n < max; i++) {
+        u64 id = g_skipped[i].title_id;
+        // The game, its update (+0x800) and its DLC (+0x1000 and up) share the bits above 0x1FFF.
+        if (!application_id || !id || (id & ~0x1FFFULL) == (application_id & ~0x1FFFULL))
+            out[n++] = &g_skipped[i];
     }
     return n;
 }

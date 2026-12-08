@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -53,8 +54,40 @@ void format_version(const UpdateEntry *e, char *out, size_t out_size) {
         snprintf(out, out_size, "update %u", e->key.version >> 16);
 }
 
+// A game's backup folder is named "<title ID> <game name>" (just "<title ID>" before its name
+// is known). The folder names are read once and again after a folder is made or renamed.
+#define MAX_BACKUP_DIRS 512
+static char g_backup_dirs[MAX_BACKUP_DIRS][96];
+static int g_backup_dir_count = -1;
+
+static void backup_game_dir(u64 application_id, char *out, size_t out_size) {
+    if (g_backup_dir_count < 0) {
+        g_backup_dir_count = 0;
+        DIR *d = opendir(BACKUP_BASE_PATH);
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL && g_backup_dir_count < MAX_BACKUP_DIRS)
+                if (strlen(ent->d_name) < sizeof(g_backup_dirs[0]))
+                    strcpy(g_backup_dirs[g_backup_dir_count++], ent->d_name);
+            closedir(d);
+        }
+    }
+    char id[17];
+    snprintf(id, sizeof(id), "%016lX", application_id);
+    for (int i = 0; i < g_backup_dir_count; i++) {
+        const char *n = g_backup_dirs[i];
+        if (!strncasecmp(n, id, 16) && (n[16] == '\0' || n[16] == ' ')) {
+            snprintf(out, out_size, BACKUP_BASE_PATH "/%.95s", n);
+            return;
+        }
+    }
+    snprintf(out, out_size, BACKUP_BASE_PATH "/%s", id);
+}
+
 static void make_backup_dir(u64 application_id, u32 version, char *out, size_t out_size) {
-    snprintf(out, out_size, BACKUP_BASE_PATH "/%016lX/v%u", application_id, version);
+    char game_dir[160];
+    backup_game_dir(application_id, game_dir, sizeof(game_dir));
+    snprintf(out, out_size, "%s/v%u", game_dir, version);
 }
 
 static void make_nca_path(const char *dir, const NcmContentId *cid, char *out, size_t out_size) {
@@ -76,6 +109,7 @@ static void ensure_dirs(const char *path) {
         }
     }
     mkdir(tmp, 0755);
+    g_backup_dir_count = -1;  // it may be a new backup folder
 }
 
 static Result write_file(const char *path, const void *data, size_t size) {
@@ -379,34 +413,43 @@ Result content_backup_update(u64 application_id, const UpdateEntry *entry) {
     return write_file(path, entry, sizeof(*entry));
 }
 
-Result content_delete_update(u64 application_id, const UpdateEntry *entry) {
-    Storage *s = get_storage(entry->storage);
-    if (!s) return RC_NOT_FOUND;
-
+// Removes one content meta key from the game's record and from s, then its content files.
+// Files that the keep list also uses stay.
+static Result remove_meta(Storage *s, u64 application_id, const NcmContentMetaKey *key,
+                          const NcmContentInfo *keep, s32 keep_count) {
     NcmContentInfo infos[MAX_CONTENT_INFOS];
     s32 info_count = 0;
-    Result rc = ncmContentMetaDatabaseListContentInfo(&s->db, &info_count, infos, MAX_CONTENT_INFOS, &entry->key, 0);
+    Result rc = ncmContentMetaDatabaseListContentInfo(&s->db, &info_count, infos, MAX_CONTENT_INFOS, key, 0);
     if (R_FAILED(rc)) return rc;
 
-    rc = nsrec_remove_key(application_id, &entry->key);
+    rc = nsrec_remove_key(application_id, key);
     if (R_FAILED(rc)) return rc;
 
-    rc = ncmContentMetaDatabaseRemove(&s->db, &entry->key);
+    rc = ncmContentMetaDatabaseRemove(&s->db, key);
     if (R_FAILED(rc)) {
-        nsrec_add_key(application_id, &entry->key, entry->storage);
+        nsrec_add_key(application_id, key, s->id);
         return rc;
     }
 
     rc = ncmContentMetaDatabaseCommit(&s->db);
     if (R_FAILED(rc)) return rc;
 
-    // A content file that can't be deleted is only leftover space; the update is already gone.
+    // A content file that can't be deleted is only leftover space; the content is already gone.
     for (s32 i = 0; i < info_count; i++) {
+        bool shared = false;
+        for (s32 j = 0; j < keep_count && !shared; j++)
+            shared = !memcmp(&keep[j].content_id, &infos[i].content_id, sizeof(NcmContentId));
         bool has = false;
-        ncmContentStorageHas(&s->cs, &has, &infos[i].content_id);
-        if (has) ncmContentStorageDelete(&s->cs, &infos[i].content_id);
+        if (!shared && R_SUCCEEDED(ncmContentStorageHas(&s->cs, &has, &infos[i].content_id)) && has)
+            ncmContentStorageDelete(&s->cs, &infos[i].content_id);
     }
     return 0;
+}
+
+Result content_delete_update(u64 application_id, const UpdateEntry *entry) {
+    Storage *s = get_storage(entry->storage);
+    if (!s) return RC_NOT_FOUND;
+    return remove_meta(s, application_id, &entry->key, NULL, 0);
 }
 
 static s64 file_size(const char *path) {
@@ -522,7 +565,7 @@ Result content_list_backups(u64 application_id, UpdateList *out) {
     memset(out, 0, sizeof(*out));
 
     char app_dir[512];
-    snprintf(app_dir, sizeof(app_dir), BACKUP_BASE_PATH "/%016lX", application_id);
+    backup_game_dir(application_id, app_dir, sizeof(app_dir));
 
     DIR *d = opendir(app_dir);
     if (!d) return 0;
@@ -545,26 +588,72 @@ Result content_list_backups(u64 application_id, UpdateList *out) {
         free(data);
     }
     closedir(d);
+
+    // Newest first, as the game screen and the restore list show them.
+    for (int i = 1; i < out->count; i++) {
+        UpdateEntry e = out->entries[i];
+        int j = i;
+        for (; j > 0 && out->entries[j - 1].key.version < e.key.version; j--)
+            out->entries[j] = out->entries[j - 1];
+        out->entries[j] = e;
+    }
     return 0;
 }
 
 static void make_name_path(u64 application_id, char *out, size_t out_size) {
-    snprintf(out, out_size, BACKUP_BASE_PATH "/%016lX/name.txt", application_id);
+    char game_dir[160];
+    backup_game_dir(application_id, game_dir, sizeof(game_dir));
+    snprintf(out, out_size, "%s/name.txt", game_dir);
+}
+
+// "<title ID> <name>", without the characters a folder name on the SD card can't hold.
+// ':' becomes " -" ("Zelda: Tears" -> "Zelda - Tears"). The name is cut at 64 bytes.
+static void backup_folder_name(u64 application_id, const char *name, char *out, size_t out_size) {
+    size_t n = snprintf(out, out_size, "%016lX ", application_id);
+    size_t max = n + 64 < out_size ? n + 64 : out_size - 1;
+    const char *p = name;
+    for (; *p && n < max; p++) {
+        unsigned char c = *p;
+        if (c < 0x20 || strchr("\\/*?\"<>|", c)) continue;
+        if (c == ':') {
+            if (n + 2 > max) break;
+            out[n++] = ' ';
+            out[n++] = '-';
+            continue;
+        }
+        out[n++] = c;
+    }
+    if (((unsigned char)*p & 0xC0) == 0x80) {  // cut in the middle of a character: drop all of it
+        while (n > 17 && ((unsigned char)out[n - 1] & 0xC0) == 0x80) n--;
+        if (n > 17) n--;
+    }
+    while (n > 16 && (out[n - 1] == ' ' || out[n - 1] == '.')) n--;
+    out[n] = '\0';
 }
 
 void content_save_name(u64 application_id, const char *name) {
-    char dir[256], path[256];
-    snprintf(dir, sizeof(dir), BACKUP_BASE_PATH "/%016lX", application_id);
-    make_name_path(application_id, path, sizeof(path));
-    ensure_dirs(dir);
-    write_file(path, name, strlen(name));
-}
+    char cur[160], folder[96], dir[160], path[192], old[0x201];
+    backup_game_dir(application_id, cur, sizeof(cur));
+    backup_folder_name(application_id, name, folder, sizeof(folder));
+    snprintf(dir, sizeof(dir), BACKUP_BASE_PATH "/%s", folder);
+    bool same_dir = !strcmp(cur, dir);
+    if (same_dir && content_load_name(application_id, old, sizeof(old)) && !strcmp(old, name))
+        return;  // already named
 
-bool content_has_saved_name(u64 application_id) {
-    char path[256];
-    struct stat st;
-    make_name_path(application_id, path, sizeof(path));
-    return stat(path, &st) == 0;
+    const char *target = dir;
+    if (!same_dir) {
+        struct stat st;
+        if (stat(cur, &st) == 0) {
+            if (rename(cur, dir) != 0) target = cur;  // keep the old folder name
+            g_backup_dir_count = -1;
+        } else {
+            ensure_dirs(dir);
+            if (stat(dir, &st) != 0) target = cur;
+        }
+    }
+    if (target == cur) ensure_dirs(cur);
+    snprintf(path, sizeof(path), "%s/name.txt", target);
+    write_file(path, name, strlen(name));
 }
 
 bool content_load_name(u64 application_id, char *out, size_t out_size) {
@@ -698,21 +787,70 @@ static void nca_name(const NcmContentId *cid, char *out, size_t out_size) {
     snprintf(out, out_size, "%s", path + 1);  // without the leading "/"
 }
 
-static bool es_listed(Service *es, u32 count_cmd, u32 list_cmd, const u8 *rights_id) {
+// The rights IDs of every common or personalized ticket on the console. Free *out.
+static Result es_list(Service *es, u32 count_cmd, u32 list_cmd, u8 **out, u32 *out_count) {
+    *out = NULL;
+    *out_count = 0;
     u32 count = 0;
-    if (R_FAILED(serviceDispatchOut(es, count_cmd, count)) || count == 0) return false;
+    Result rc = serviceDispatchOut(es, count_cmd, count);
+    if (R_FAILED(rc) || count == 0) return rc;
     u8 *ids = malloc((size_t)count * RIGHTS_ID_SIZE);
-    if (!ids) return false;
+    if (!ids) return RC_NO_MEM;
 
     u32 written = 0;
-    bool found = false;
-    Result rc = serviceDispatchOut(es, list_cmd, written,
+    rc = serviceDispatchOut(es, list_cmd, written,
         .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
         .buffers = { { ids, (size_t)count * RIGHTS_ID_SIZE } });
-    for (u32 i = 0; R_SUCCEEDED(rc) && i < written && i < count && !found; i++)
+    if (R_FAILED(rc)) {
+        free(ids);
+        return rc;
+    }
+    *out = ids;
+    *out_count = written < count ? written : count;
+    return 0;
+}
+
+static bool es_listed(Service *es, u32 count_cmd, u32 list_cmd, const u8 *rights_id) {
+    u8 *ids;
+    u32 count;
+    if (R_FAILED(es_list(es, count_cmd, list_cmd, &ids, &count))) return false;
+    bool found = false;
+    for (u32 i = 0; i < count && !found; i++)
         found = memcmp(ids + i * RIGHTS_ID_SIZE, rights_id, RIGHTS_ID_SIZE) == 0;
     free(ids);
     return found;
+}
+
+Result content_ticket_status(u64 application_id, TicketStatus *out) {
+    memset(out, 0, sizeof(*out));
+    Service es;
+    Result rc = smGetService(&es, "es");
+    if (R_FAILED(rc)) return rc;
+
+    static const u32 cmds[2][2] = {
+        { ES_CMD_COUNT_COMMON, ES_CMD_LIST_COMMON },
+        { ES_CMD_COUNT_PERSONALIZED, ES_CMD_LIST_PERSONALIZED },
+    };
+    bool listed = false;
+    for (int k = 0; k < 2; k++) {
+        u8 *ids;
+        u32 count;
+        Result list_rc = es_list(&es, cmds[k][0], cmds[k][1], &ids, &count);
+        if (R_FAILED(list_rc)) { rc = list_rc; continue; }
+        listed = true;
+        u8 kind = k == 0 ? TICKET_COMMON : TICKET_PERSONALIZED;
+        // A rights ID starts with the title ID it unlocks, big-endian.
+        for (u32 i = 0; i < count; i++) {
+            u64 id = 0;
+            for (int b = 0; b < 8; b++) id = (id << 8) | ids[i * RIGHTS_ID_SIZE + b];
+            if (id == application_id) out->game = kind;
+            else if (id == patch_id_for(application_id)) out->update = kind;
+            else if (dlc_belongs_to(id, application_id)) out->dlc++;
+        }
+        free(ids);
+    }
+    serviceClose(&es);
+    return listed ? 0 : rc;
 }
 
 // Adds the update's ticket unless the console already has it (it usually does when the update
@@ -818,6 +956,29 @@ static Result read_packaged_meta(Storage *s, const NcmContentId *cid, u64 patch_
     return rc;
 }
 
+// After a newer version went in: older versions of the same update, DLC or game are removed,
+// from every storage. On the new one's storage, files it shares with them stay.
+static void remove_older(u64 record_app_id, const NcmContentMetaKey *key, const Storage *new_s,
+                         const NcmContentInfo *keep, s32 keep_count, InstallResult *res) {
+    for (size_t i = 0; i < NUM_STORAGES; i++) {
+        Storage *s = &g_storages[i];
+        if (!s->open) continue;
+        NcmContentMetaKey keys[MAX_UPDATES];
+        s32 total = 0, written = 0;
+        if (R_FAILED(ncmContentMetaDatabaseList(&s->db, &total, &written, keys, MAX_UPDATES,
+                (NcmContentMetaType)key->type, 0, key->id, key->id, NcmContentInstallType_Full)))
+            continue;
+        for (s32 j = 0; j < written; j++) {
+            if (keys[j].id != key->id || keys[j].version >= key->version) continue;
+            bool same = s == new_s;
+            if (R_SUCCEEDED(remove_meta(s, record_app_id, &keys[j], same ? keep : NULL, same ? keep_count : 0)))
+                res->replaced++;
+            else
+                res->replace_failed = true;
+        }
+    }
+}
+
 // Next to the game when it's installed; otherwise (game cards) on the SD card.
 static Storage *install_storage(u64 application_id) {
     NcmContentMetaKey key;
@@ -828,9 +989,10 @@ static Storage *install_storage(u64 application_id) {
     return s ? s : first_open_storage();
 }
 
-Result content_install_update(u64 application_id, const UpdateSource *src, InstallResult *res) {
+Result content_install_update(u64 application_id, const UpdateSource *src, bool skip_ticket, InstallResult *res) {
     memset(res, 0, sizeof(*res));
     const u64 patch_id = patch_id_for(application_id);
+    u64 record_app_id = application_id;  // the game whose record lists the new content
 
     const SourceFile *meta_file = update_source_find_suffix(src, ".cnmt.nca");
     NcmContentId meta_id;
@@ -841,7 +1003,7 @@ Result content_install_update(u64 application_id, const UpdateSource *src, Insta
     res->entry.storage = s->id;
 
     // The ticket first: if the console refuses it, nothing has been written yet.
-    Result rc = install_ticket(src, res);
+    Result rc = skip_ticket ? 0 : install_ticket(src, res);
     if (R_FAILED(rc)) return rc;
 
     u8 *buf = malloc(NCA_READ_BUFFER_SIZE);
@@ -855,7 +1017,7 @@ Result content_install_update(u64 application_id, const UpdateSource *src, Insta
     void *meta = NULL, *record = NULL;
     size_t meta_size = 0;
     u64 done = 0, total = 0;
-    bool meta_written = false, recorded = false;
+    bool meta_written = false, db_set = false, recorded = false;
 
     // The metadata NCA lists the update's other files and its version.
     bool has = false;
@@ -866,21 +1028,33 @@ Result content_install_update(u64 application_id, const UpdateSource *src, Insta
         if (f) fclose(f);
         meta_written = R_SUCCEEDED(rc);
     }
-    if (R_SUCCEEDED(rc))
+    if (R_SUCCEEDED(rc)) {
         rc = read_packaged_meta(s, &meta_id, patch_id, &meta, &meta_size);
+        if (R_FAILED(rc)) res->meta_failed = true;
+    }
 
     const PackagedMetaHeader *h = meta;
     const u8 *m = meta;
     size_t ext_off = sizeof(PackagedMetaHeader), info_off = 0, cmi_off = 0, data_off = 0;
     u32 ext_data_size = 0;
     if (R_SUCCEEDED(rc)) {
-        if (h->id != patch_id || h->type != NcmContentMetaType_Patch) {
+        bool is_update = h->type == NcmContentMetaType_Patch && h->id == patch_id;
+        bool is_dlc = h->type == NcmContentMetaType_AddOnContent && dlc_belongs_to(h->id, application_id);
+        bool is_game = h->type == NcmContentMetaType_Application && (application_id == 0 || h->id == application_id);
+        if (is_game) record_app_id = h->id;
+        NcmContentMetaKey installed;
+        NcmStorageId installed_storage;
+        if (!is_update && !is_dlc && !is_game) {
             rc = CONTENT_RC_WRONG_GAME;
+        } else if (R_SUCCEEDED(content_get_latest_key(h->id, &installed, &installed_storage)) &&
+                   installed.version >= h->version) {
+            rc = CONTENT_RC_ALREADY_INSTALLED;
         } else {
             info_off = ext_off + h->extended_header_size;
             cmi_off = info_off + (size_t)h->content_count * PACKAGED_INFO_SIZE;
             data_off = cmi_off + (size_t)h->content_meta_count * sizeof(NcmContentMetaInfo);
-            if (h->extended_header_size >= PATCH_EXT_DATA_SIZE_OFFSET + 4 && info_off <= meta_size)
+            if (h->type == NcmContentMetaType_Patch &&
+                h->extended_header_size >= PATCH_EXT_DATA_SIZE_OFFSET + 4 && info_off <= meta_size)
                 memcpy(&ext_data_size, m + ext_off + PATCH_EXT_DATA_SIZE_OFFSET, 4);
             if (data_off + ext_data_size > meta_size) rc = RC_IO;
         }
@@ -910,12 +1084,15 @@ Result content_install_update(u64 application_id, const UpdateSource *src, Insta
         has = false;
         ncmContentStorageHas(&s->cs, &has, &infos[i].content_id);
         if (has) continue;
-        char name[48];
+        char name[64];
         nca_name(&infos[i].content_id, name, sizeof(name));
         files[i] = update_source_find(src, name);
         if (!files[i]) {
             snprintf(res->missing, sizeof(res->missing), "%s", name);
-            rc = CONTENT_RC_MISSING_FILE;
+            // Files unpacked from an .nsz (or an .nsz renamed to .nsp) hold .ncz files instead.
+            char ncz[64];
+            snprintf(ncz, sizeof(ncz), "%.32s.ncz", name);
+            rc = update_source_find(src, ncz) ? CONTENT_RC_COMPRESSED : CONTENT_RC_MISSING_FILE;
         } else {
             total += files[i]->size;
         }
@@ -961,17 +1138,25 @@ Result content_install_update(u64 application_id, const UpdateSource *src, Insta
 
         NcmContentMetaKey key;
         memset(&key, 0, sizeof(key));
-        key.id = patch_id;
+        key.id = h->id;
         key.version = h->version;
-        key.type = NcmContentMetaType_Patch;
+        key.type = h->type;
         key.install_type = NcmContentInstallType_Full;
 
         rc = ncmContentMetaDatabaseSet(&s->db, &key, record, record_size);
+        db_set = R_SUCCEEDED(rc);
         if (R_SUCCEEDED(rc)) rc = ncmContentMetaDatabaseCommit(&s->db);
+        if (R_SUCCEEDED(rc)) {
+            rc = nsrec_add_key(record_app_id, &key, s->id);
+            if (R_FAILED(rc)) res->record_failed = true;
+        }
         if (R_SUCCEEDED(rc)) {
             recorded = true;
             res->entry.key = key;
-            rc = nsrec_add_key(application_id, &key, s->id);
+        } else if (db_set) {
+            // The game's record didn't take it, so the database entry goes again too.
+            ncmContentMetaDatabaseRemove(&s->db, &key);
+            ncmContentMetaDatabaseCommit(&s->db);
         }
     }
     free(record);
@@ -983,6 +1168,107 @@ Result content_install_update(u64 application_id, const UpdateSource *src, Insta
         for (s32 i = 1; i < count; i++)
             if (written[i]) ncmContentStorageDelete(&s->cs, &infos[i].content_id);
     }
-    if (recorded) fill_display_version(&res->entry);
+    if (recorded) {
+        remove_older(record_app_id, &res->entry.key, s, infos, count, res);
+        if (res->entry.key.type == NcmContentMetaType_Patch) fill_display_version(&res->entry);
+    }
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
+// Saving installed DLC to the SD card
+// ---------------------------------------------------------------------------
+
+Result content_list_dlc(u64 application_id, UpdateList *out) {
+    memset(out, 0, sizeof(*out));
+    // A game's DLC IDs: its ID + 0x1000 + 1 to 0xFFF.
+    const u64 first = (application_id & ~0xFFFULL) + 0x1001;
+    Result last = 0;
+
+    for (size_t i = 0; i < NUM_STORAGES; i++) {
+        Storage *s = &g_storages[i];
+        if (!s->open) continue;
+        static NcmContentMetaKey keys[MAX_UPDATES];
+        s32 total = 0, written = 0;
+        Result rc = ncmContentMetaDatabaseList(&s->db, &total, &written, keys, MAX_UPDATES,
+            NcmContentMetaType_AddOnContent, 0, first, first + 0xFFE, NcmContentInstallType_Full);
+        if (R_FAILED(rc)) { last = rc; continue; }
+        for (s32 j = 0; j < written && out->count < MAX_UPDATES; j++) {
+            if (!dlc_belongs_to(keys[j].id, application_id)) continue;
+            UpdateEntry *e = &out->entries[out->count++];
+            e->key = keys[j];
+            e->storage = s->id;
+        }
+    }
+    return out->count > 0 ? 0 : last;
+}
+
+// Copies one content file out, under a ".part" name until it's complete.
+static Result save_nca(Storage *s, const NcmContentId *cid, const char *path, u8 *buf, u64 *done, u64 total) {
+    s64 size = 0;
+    Result rc = ncmContentStorageGetSizeFromContentId(&s->cs, &size, cid);
+    if (R_FAILED(rc)) return rc;
+
+    char part[700];
+    snprintf(part, sizeof(part), "%s.part", path);
+    FILE *f = fopen(part, "wb");
+    if (!f) return RC_IO;
+    for (s64 offset = 0; offset < size && R_SUCCEEDED(rc); ) {
+        size_t chunk = NCA_READ_BUFFER_SIZE;
+        if (offset + (s64)chunk > size) chunk = (size_t)(size - offset);
+        rc = ncmContentStorageReadContentIdFile(&s->cs, buf, chunk, cid, offset);
+        if (R_SUCCEEDED(rc) && fwrite(buf, 1, chunk, f) != chunk) rc = RC_IO;
+        offset += chunk;
+        *done += chunk;
+        ui_progress(SAVE_DLC_STEP_LABEL, *done, total);
+    }
+    if (fclose(f) != 0 && R_SUCCEEDED(rc)) rc = RC_IO;
+
+    if (R_SUCCEEDED(rc)) {
+        remove(path);
+        if (rename(part, path) != 0) rc = RC_IO;
+    }
+    if (R_FAILED(rc)) remove(part);
+    return rc;
+}
+
+Result content_save_dlc(const UpdateEntry *dlc, u64 *done, u64 total) {
+    Storage *s = get_storage(dlc->storage);
+    if (!s) return RC_NOT_FOUND;
+
+    NcmContentInfo infos[MAX_CONTENT_INFOS];
+    s32 count = 0;
+    Result rc = ncmContentMetaDatabaseListContentInfo(&s->db, &count, infos, MAX_CONTENT_INFOS, &dlc->key, 0);
+    if (R_FAILED(rc)) return rc;
+
+    char dir[96], name[64], path[640];
+    snprintf(dir, sizeof(dir), DLC_FILES_PATH "/%016lX v%u", dlc->key.id, dlc->key.version);
+
+    // The .cnmt.nca goes last: VersionForge only offers a folder that has one, so a copy
+    // that stops halfway is never offered for installing. Without one it couldn't be installed.
+    bool has_meta = false;
+    for (s32 i = 0; i < count; i++) {
+        if (infos[i].content_type != NcmContentType_Meta) continue;
+        has_meta = true;
+        nca_name(&infos[i].content_id, name, sizeof(name));
+        snprintf(path, sizeof(path), "%s/%.32s.cnmt.nca", dir, name);
+        struct stat st;
+        if (stat(path, &st) == 0) return CONTENT_RC_ALREADY_SAVED;
+    }
+    if (!has_meta) return RC_NOT_FOUND;
+
+    ensure_dirs(dir);
+    u8 *buf = malloc(NCA_READ_BUFFER_SIZE);
+    if (!buf) return RC_NO_MEM;
+    for (int pass = 0; pass < 2 && R_SUCCEEDED(rc); pass++) {
+        for (s32 i = 0; i < count && R_SUCCEEDED(rc); i++) {
+            bool is_meta = infos[i].content_type == NcmContentType_Meta;
+            if (is_meta != (pass == 1)) continue;
+            nca_name(&infos[i].content_id, name, sizeof(name));
+            snprintf(path, sizeof(path), "%s/%.32s%s", dir, name, is_meta ? ".cnmt.nca" : ".nca");
+            rc = save_nca(s, &infos[i].content_id, path, buf, done, total);
+        }
+    }
+    free(buf);
     return rc;
 }
