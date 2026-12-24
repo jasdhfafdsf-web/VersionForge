@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,72 @@ void format_version(const UpdateEntry *e, char *out, size_t out_size) {
         snprintf(out, out_size, "%s", e->display_version);
     else
         snprintf(out, out_size, "update %u", e->key.version >> 16);
+}
+
+void format_sysver(u32 sysver, char *out, size_t out_size) {
+    snprintf(out, out_size, "%u.%u.%u",
+        (sysver >> 26) & 0x3Fu, (sysver >> 20) & 0x3Fu, (sysver >> 16) & 0x0Fu);
+}
+
+_Static_assert(sizeof(NcmContentMetaHeader) == 8, "NcmContentMetaHeader size");
+_Static_assert(sizeof(NcmPatchMetaExtendedHeader) == 24, "NcmPatchMetaExtendedHeader size");
+_Static_assert(offsetof(NcmPatchMetaExtendedHeader, required_system_version) == 8,
+               "NcmPatchMetaExtendedHeader.required_system_version offset");
+_Static_assert(sizeof(NcmApplicationMetaExtendedHeader) == 16, "NcmApplicationMetaExtendedHeader size");
+_Static_assert(offsetof(NcmApplicationMetaExtendedHeader, required_system_version) == 8,
+               "NcmApplicationMetaExtendedHeader.required_system_version offset");
+
+static u32 current_system_version(void) {
+    NsSystemDeliveryInfo info;
+    memset(&info, 0, sizeof(info));
+    if (R_SUCCEEDED(nsGetSystemDeliveryInfo(&info)) && info.data.system_update_version)
+        return info.data.system_update_version;
+
+    if (R_SUCCEEDED(setsysInitialize())) {
+        SetSysFirmwareVersion fw;
+        memset(&fw, 0, sizeof(fw));
+        Result rc = setsysGetFirmwareVersion(&fw);
+        setsysExit();
+        if (R_SUCCEEDED(rc) && fw.major)
+            return ((u32)fw.major << 26) | ((u32)fw.minor << 20) | ((u32)fw.micro << 16);
+    }
+    return 0;
+}
+
+// Lowers required_system_version inside an NCM content meta record to the console's
+// current firmware when the record demands a newer firmware than is installed.
+static bool lower_record_sysver(u8 *record, size_t record_size, u8 meta_type,
+                                u32 *out_from, u32 *out_to) {
+    size_t min_ext = 0, req_off = 0;
+    if (meta_type == NcmContentMetaType_Patch) {
+        min_ext = sizeof(NcmPatchMetaExtendedHeader);
+        req_off = sizeof(NcmContentMetaHeader) +
+                  offsetof(NcmPatchMetaExtendedHeader, required_system_version);
+    } else if (meta_type == NcmContentMetaType_Application) {
+        min_ext = sizeof(NcmApplicationMetaExtendedHeader);
+        req_off = sizeof(NcmContentMetaHeader) +
+                  offsetof(NcmApplicationMetaExtendedHeader, required_system_version);
+    } else {
+        return false;
+    }
+
+    if (record_size < sizeof(NcmContentMetaHeader) + min_ext) return false;
+    NcmContentMetaHeader hdr;
+    memcpy(&hdr, record, sizeof(hdr));
+    if (hdr.extended_header_size < min_ext || req_off + sizeof(u32) > record_size)
+        return false;
+
+    u32 installed = current_system_version();
+    if (!installed) return false;
+
+    u32 required = 0;
+    memcpy(&required, record + req_off, sizeof(required));
+    if (required <= installed) return false;
+
+    memcpy(record + req_off, &installed, sizeof(installed));
+    if (out_from) *out_from = required;
+    if (out_to) *out_to = installed;
+    return true;
 }
 
 // A game's backup folder is named "<title ID> <game name>" (just "<title ID>" before its name
@@ -245,7 +312,7 @@ static Result read_nacp_from(Storage *s, const NcmContentMetaKey *key, NacpStruc
     if (!control) return RC_NOT_FOUND;
 
     // FS validates both of these against the NCA itself, so take them from the content, not the key.
-    FsContentAttributes attr = (FsContentAttributes)control->attr;
+    FsContentAttributes attr = (FsContentAttributes)(control->attr & 0x0f);
     u64 program_id = key->id;
     if (hosversionAtLeast(17, 0, 0)) {
         u64 pid = 0;
@@ -595,14 +662,91 @@ Result content_restore_update(u64 application_id, const UpdateEntry *backup) {
     free(buf);
     free(info_data);
 
-    if (R_SUCCEEDED(rc))
+    if (R_SUCCEEDED(rc)) {
+        lower_record_sysver(meta, meta_size, backup->key.type, NULL, NULL);
         rc = ncmContentMetaDatabaseSet(&s->db, &backup->key, meta, meta_size);
+    }
     free(meta);
     if (R_SUCCEEDED(rc))
         rc = ncmContentMetaDatabaseCommit(&s->db);
     if (R_SUCCEEDED(rc))
         rc = nsrec_add_key(application_id, &backup->key, s->id);
     return rc;
+}
+
+// Lowers required_system_version on installed Patch and Application records of a game
+// across writable storages when any record requires a newer firmware than is installed.
+Result content_lower_sysver(u64 application_id, u32 *out_from, u32 *out_to, int *out_lowered) {
+    if (out_from) *out_from = 0;
+    if (out_to) *out_to = 0;
+    if (out_lowered) *out_lowered = 0;
+    if (!g_initialized) return RC_NOT_FOUND;
+
+    const u32 installed = current_system_version();
+    if (!installed) return RC_NOT_FOUND;
+    if (out_to) *out_to = installed;
+
+    const u64 ids[2] = { patch_id_for(application_id), application_id };
+    const NcmContentMetaType types[2] = { NcmContentMetaType_Patch, NcmContentMetaType_Application };
+    Result last_err = 0;
+    int lowered = 0;
+    u32 max_from = 0;
+
+    for (size_t si = 0; si < NUM_STORAGES; si++) {
+        Storage *s = &g_storages[si];
+        if (!s->open) continue;
+        bool dirty = false;
+
+        for (int ti = 0; ti < 2; ti++) {
+            NcmContentMetaKey keys[MAX_UPDATES];
+            s32 total = 0, written = 0;
+            if (R_FAILED(ncmContentMetaDatabaseList(&s->db, &total, &written, keys, MAX_UPDATES,
+                    types[ti], 0, ids[ti], ids[ti], NcmContentInstallType_Full)))
+                continue;
+
+            for (s32 k = 0; k < written; k++) {
+                u32 req = 0;
+                if (R_FAILED(ncmContentMetaDatabaseGetRequiredSystemVersion(&s->db, &req, &keys[k])))
+                    continue;
+                if (req <= installed) continue;
+
+                u64 size = 0;
+                Result rc = ncmContentMetaDatabaseGetSize(&s->db, &size, &keys[k]);
+                if (R_FAILED(rc) || size == 0 || size > 4 * 1024 * 1024) {
+                    if (R_FAILED(rc)) last_err = rc;
+                    continue;
+                }
+                u8 *rec = malloc((size_t)size);
+                if (!rec) { last_err = RC_NO_MEM; continue; }
+
+                u64 got = 0;
+                rc = ncmContentMetaDatabaseGet(&s->db, &keys[k], &got, rec, size);
+                u32 from = 0, to = 0;
+                if (R_SUCCEEDED(rc) && got == size &&
+                    lower_record_sysver(rec, (size_t)size, keys[k].type, &from, &to)) {
+                    rc = ncmContentMetaDatabaseSet(&s->db, &keys[k], rec, size);
+                    if (R_SUCCEEDED(rc)) {
+                        dirty = true;
+                        lowered++;
+                        if (from > max_from) max_from = from;
+                    } else {
+                        last_err = rc;
+                    }
+                } else if (R_FAILED(rc)) {
+                    last_err = rc;
+                }
+                free(rec);
+            }
+        }
+        if (dirty) {
+            Result rc = ncmContentMetaDatabaseCommit(&s->db);
+            if (R_FAILED(rc)) last_err = rc;
+        }
+    }
+
+    if (out_from) *out_from = max_from;
+    if (out_lowered) *out_lowered = lowered;
+    return last_err;
 }
 
 Result content_list_backups(u64 application_id, UpdateList *out) {
@@ -982,24 +1126,52 @@ static Result install_ticket(const UpdateSource *src, InstallResult *res) {
     return rc;
 }
 
+// Switch 2 NCAs carry plaintext "NHR0" at offset 0x200 and require content attribute 1
+// (or FsContentAttributes_All) when opened through FS; Switch 1 NCA3 headers are encrypted
+// and use FsContentAttributes_None.
+static bool content_is_switch2_nca(Storage *s, const NcmContentId *cid) {
+    u8 hdr[0x204];
+    if (R_FAILED(ncmContentStorageReadContentIdFile(&s->cs, hdr, sizeof(hdr), cid, 0)))
+        return false;
+    return memcmp(hdr + 0x200, "NHR0", 4) == 0;
+}
+
 // Reads the .cnmt file out of an installed metadata NCA.
-static Result read_packaged_meta(Storage *s, const NcmContentId *cid, u64 patch_id, void **out, size_t *out_size) {
+static Result read_packaged_meta(Storage *s, const NcmContentId *cid, u64 patch_id,
+                                 void **out, size_t *out_size, u8 *out_attr) {
     char path[FS_MAX_PATH] = {0};
     Result rc = ncmContentStorageGetPath(&s->cs, path, sizeof(path), cid);
     if (R_FAILED(rc)) return rc;
 
-    u64 program_id = patch_id;
-    if (hosversionAtLeast(17, 0, 0)) {
-        u64 pid = 0;
-        if (R_SUCCEEDED(ncmContentStorageGetProgramId(&s->cs, &pid, cid, FsContentAttributes_None)) && pid)
-            program_id = pid;
-    }
+    const bool is_s2 = content_is_switch2_nca(s, cid);
+    const FsContentAttributes attrs[3] = {
+        is_s2 ? (FsContentAttributes)1 : FsContentAttributes_None,
+        FsContentAttributes_All,
+        is_s2 ? FsContentAttributes_None : (FsContentAttributes)1,
+    };
 
     FsFileSystem fs;
-    rc = fsOpenFileSystemWithId(&fs, program_id, FsFileSystemType_ContentMeta, path, FsContentAttributes_None);
-    if (R_FAILED(rc))
-        rc = fsOpenFileSystemWithId(&fs, 0, FsFileSystemType_ContentMeta, path, FsContentAttributes_None);
+    u8 matched_attr = is_s2 ? 1 : 0;
+    rc = RC_NOT_FOUND;
+    for (int i = 0; i < 3; i++) {
+        FsContentAttributes attr = attrs[i];
+        u64 program_id = patch_id;
+        if (hosversionAtLeast(17, 0, 0)) {
+            u64 pid = 0;
+            if (R_SUCCEEDED(ncmContentStorageGetProgramId(&s->cs, &pid, cid, attr)) && pid)
+                program_id = pid;
+        }
+
+        rc = fsOpenFileSystemWithId(&fs, program_id, FsFileSystemType_ContentMeta, path, attr);
+        if (R_FAILED(rc) && program_id != 0)
+            rc = fsOpenFileSystemWithId(&fs, 0, FsFileSystemType_ContentMeta, path, attr);
+        if (R_SUCCEEDED(rc)) {
+            matched_attr = (attr == FsContentAttributes_All) ? (is_s2 ? 1 : 0) : (u8)attr;
+            break;
+        }
+    }
     if (R_FAILED(rc)) return rc;
+    if (out_attr) *out_attr = matched_attr;
 
     static FsDirectoryEntry ent;
     bool found = false;
@@ -1114,8 +1286,9 @@ Result content_install_update(u64 application_id, const UpdateSource *src, bool 
         if (f) fclose(f);
         meta_written = R_SUCCEEDED(rc);
     }
+    u8 meta_attr = 0;
     if (R_SUCCEEDED(rc)) {
-        rc = read_packaged_meta(s, &meta_id, patch_id, &meta, &meta_size);
+        rc = read_packaged_meta(s, &meta_id, patch_id, &meta, &meta_size, &meta_attr);
         if (R_FAILED(rc)) res->meta_failed = true;
     }
 
@@ -1153,6 +1326,7 @@ Result content_install_update(u64 application_id, const UpdateSource *src, bool 
         mi->content_id = meta_id;
         mi->size_low = (u32)meta_file->size;
         mi->size_high = (u8)(meta_file->size >> 32);
+        mi->attr = meta_attr;
         mi->content_type = NcmContentType_Meta;
     }
 
@@ -1208,12 +1382,14 @@ Result content_install_update(u64 application_id, const UpdateSource *src, bool 
         if (!record) rc = RC_NO_MEM;
     }
     if (R_SUCCEEDED(rc)) {
+        // Byte 7 of NcmContentMetaHeader is ContentMetaPlatform on HOS 17.0.0+
+        // (still named storage_id in libnx/libounce), 0 for Switch 1 and 1 for Switch 2.
         NcmContentMetaHeader mh = {
             .extended_header_size = h->extended_header_size,
             .content_count = (u16)count,
             .content_meta_count = h->content_meta_count,
             .attributes = h->attributes,
-            .storage_id = 0,
+            .storage_id = h->platform,
         };
         u8 *p = record;
         memcpy(p, &mh, sizeof(mh));                           p += sizeof(mh);
@@ -1221,6 +1397,9 @@ Result content_install_update(u64 application_id, const UpdateSource *src, bool 
         memcpy(p, infos, count * sizeof(NcmContentInfo));     p += count * sizeof(NcmContentInfo);
         memcpy(p, m + cmi_off, data_off - cmi_off);           p += data_off - cmi_off;
         memcpy(p, m + data_off, ext_data_size);
+
+        if (lower_record_sysver(record, record_size, h->type, &res->fw_from, &res->fw_to))
+            res->fw_lowered = true;
 
         NcmContentMetaKey key;
         memset(&key, 0, sizeof(key));
