@@ -415,6 +415,16 @@ static void do_restore(AppEntry *app) {
     ui_step_start(RESTORE_STEP_LABEL);
     Result rc = content_restore_update(app->application_id, entry);
     ui_step_done(RESTORE_STEP_LABEL, R_SUCCEEDED(rc));
+    bool launch_reset = false;
+    if (R_SUCCEEDED(rc)) {
+        LaunchStatus ls;
+        launch_status_get(app->application_id, &ls);
+        if (R_FAILED(ls.check_rc) || ls.launch_required > entry->key.version) {
+            u32 before = 0, after = 0;
+            if (R_SUCCEEDED(launch_required_reset(app->application_id, &before, &after)) && after == 0)
+                launch_reset = true;
+        }
+    }
     app_entry_refresh(app);
 
     ui_printf("\n");
@@ -427,6 +437,8 @@ static void do_restore(AppEntry *app) {
         ui_error_code(rc);
     } else {
         ui_printf(COLOR_GREEN "Done! The game is on version %s again." COLOR_RESET "\n", ver);
+        if (launch_reset)
+            ui_note("Cleared the newer-update launch requirement so this version can start.");
         warn_code_mod(app->application_id);
     }
     ui_wait_ok();
@@ -526,6 +538,16 @@ static u64 do_install(AppEntry *app, UpdateKind kind) {
         ui_step_done(INSTALL_STEP_LABEL, R_SUCCEEDED(rc));
         skipped = true;
     }
+    bool launch_reset = false;
+    if (R_SUCCEEDED(rc) && kind == UPDATE_KIND_UPDATE && application_id) {
+        LaunchStatus ls;
+        launch_status_get(application_id, &ls);
+        if (R_FAILED(ls.check_rc) || ls.launch_required > res.entry.key.version) {
+            u32 before = 0, after = 0;
+            if (R_SUCCEEDED(launch_required_reset(application_id, &before, &after)) && after == 0)
+                launch_reset = true;
+        }
+    }
     if (app) app_entry_refresh(app);
     else if (R_SUCCEEDED(rc)) app_list_get(&g_apps);
 
@@ -573,6 +595,14 @@ static u64 do_install(AppEntry *app, UpdateKind kind) {
         ui_printf(COLOR_GREEN "Done! The %s is installed." COLOR_RESET "\n", what);
         if (kind == UPDATE_KIND_GAME) ui_text("It's on your HOME menu and in VersionForge's game list.");
     }
+    if (R_SUCCEEDED(rc) && res.fw_lowered) {
+        char from_s[24], to_s[24];
+        format_sysver(res.fw_from, from_s, sizeof(from_s));
+        format_sysver(res.fw_to, to_s, sizeof(to_s));
+        ui_printf(COLOR_GREEN "Required firmware lowered: %s -> %s." COLOR_RESET "\n", from_s, to_s);
+    }
+    if (R_SUCCEEDED(rc) && launch_reset)
+        ui_note("Cleared the newer-update launch requirement so this version can start.");
     if (R_SUCCEEDED(rc) && res.replaced > 0)
         ui_text("The older version was removed.");
     if (R_SUCCEEDED(rc) && res.replace_failed)
@@ -711,11 +741,20 @@ static void do_launch_fix(AppEntry *app) {
     ui_screen(app->name);
     heading("Let this version start");
     bool ok = run_launch_fix(app);
+    u32 fw_from = 0, fw_to = 0;
+    int fw_lowered = 0;
+    content_lower_sysver(app->application_id, &fw_from, &fw_to, &fw_lowered);
     app_entry_refresh(app);
 
     ui_printf("\n");
     if (ok) {
         ui_success("Done! The game should start now.");
+        if (fw_lowered > 0) {
+            char from_s[24], to_s[24];
+            format_sysver(fw_from, from_s, sizeof(from_s));
+            format_sysver(fw_to, to_s, sizeof(to_s));
+            ui_printf(COLOR_GREEN "Required firmware lowered: %s -> %s." COLOR_RESET "\n", from_s, to_s);
+        }
         ui_note("If it still asks for an update, restart your console.");
     } else {
         ui_error("The console didn't accept the change.");

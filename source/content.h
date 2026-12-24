@@ -57,6 +57,9 @@ typedef struct {
     bool record_failed;       // the console's game list refused it; the install was undone
     int replaced;             // older versions removed after the new one went in
     bool replace_failed;      // an older version couldn't be removed and is still installed
+    bool fw_lowered;          // required_system_version was lowered to the console's firmware
+    u32 fw_from;              // original required_system_version before lowering
+    u32 fw_to;                // console's system_update_version written to NCM
 } InstallResult;
 
 // Tickets on the console (the licenses that unlock a game's encrypted files).
@@ -74,6 +77,7 @@ Result content_ticket_status(u64 application_id, TicketStatus *out);
 
 // "3.0.3", or "update 7" when the update's own version string is unknown.
 void format_version(const UpdateEntry *e, char *out, size_t out_size);
+void format_sysver(u32 sysver, char *out, size_t out_size);
 const char *storage_name(NcmStorageId storage);
 
 Result content_init(void);
@@ -96,6 +100,7 @@ Result content_sd_free_space(u64 *out_bytes);
 Result content_backup_update(u64 application_id, const UpdateEntry *entry);
 Result content_delete_update(u64 application_id, const UpdateEntry *entry);
 Result content_restore_update(u64 application_id, const UpdateEntry *backup);
+Result content_lower_sysver(u64 application_id, u32 *out_from, u32 *out_to, int *out_lowered);
 Result content_list_backups(u64 application_id, UpdateList *out);
 // Installs an update, DLC or the game itself copied from a PC (.nsp file or unzipped folder),
 // ticket included. Older versions of what it installs are removed afterwards.
