@@ -1345,3 +1345,269 @@ Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done
     free(buf);
     return rc;
 }
+
+// ---------------------------------------------------------------------------
+// Saving an installed update as a single .nsp (PFS0) to UPDATE_FILES_PATH/
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    u32 magic;
+    u32 file_count;
+    u32 strtab_size;
+    u32 reserved;
+} Pfs0Header;
+
+typedef struct {
+    u64 data_offset;
+    u64 file_size;
+    u32 name_offset;
+    u32 reserved;
+} Pfs0Entry;
+
+_Static_assert(sizeof(Pfs0Header) == 16, "PFS0 header size");
+_Static_assert(sizeof(Pfs0Entry) == 24, "PFS0 entry size");
+
+static Result sd_write_retry(FsFile *f, s64 offset, const void *data, size_t size) {
+    Result rc = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        rc = fsFileWrite(f, offset, data, size, FsWriteOption_None);
+        if (R_SUCCEEDED(rc)) return 0;
+        svcSleepThread(250000000ULL);
+    }
+    return rc;
+}
+
+static const char *xml_content_type_name(u8 ctype) {
+    switch (ctype) {
+        case NcmContentType_Meta:             return "Meta";
+        case NcmContentType_Program:          return "Program";
+        case NcmContentType_Data:             return "Data";
+        case NcmContentType_Control:          return "Control";
+        case NcmContentType_HtmlDocument:     return "HtmlDocument";
+        case NcmContentType_LegalInformation: return "LegalInformation";
+        case NcmContentType_DeltaFragment:    return "DeltaFragment";
+        default:                              return "Data";
+    }
+}
+
+static size_t build_cnmt_xml(char *out, size_t cap, u64 application_id, const UpdateEntry *entry,
+                             const NcmContentInfo *infos, const s64 *sizes,
+                             const u8 hashes[][SHA256_HASH_SIZE], s32 count) {
+    size_t pos = 0;
+    int n = snprintf((out && cap > pos) ? out + pos : NULL, cap > pos ? cap - pos : 0,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<ContentMeta>\n"
+        "  <Type>Patch</Type>\n"
+        "  <Id>0x%016lx</Id>\n"
+        "  <Version>%u</Version>\n",
+        (unsigned long)entry->key.id, entry->key.version);
+    if (n < 0) return 0;
+    pos += (size_t)n;
+
+    for (s32 i = 0; i < count; i++) {
+        char id_hex[33], hash_hex[65];
+        for (int b = 0; b < 16; b++)
+            snprintf(id_hex + b * 2, 3, "%02x", infos[i].content_id.c[b]);
+        for (int b = 0; b < SHA256_HASH_SIZE; b++)
+            snprintf(hash_hex + b * 2, 3, "%02x", hashes ? hashes[i][b] : 0u);
+        n = snprintf((out && cap > pos) ? out + pos : NULL, cap > pos ? cap - pos : 0,
+            "  <Content>\n"
+            "    <Type>%s</Type>\n"
+            "    <Id>%s</Id>\n"
+            "    <Size>%lld</Size>\n"
+            "    <Hash>%s</Hash>\n"
+            "  </Content>\n",
+            xml_content_type_name(infos[i].content_type),
+            id_hex, (long long)sizes[i], hash_hex);
+        if (n < 0) return 0;
+        pos += (size_t)n;
+    }
+
+    n = snprintf((out && cap > pos) ? out + pos : NULL, cap > pos ? cap - pos : 0,
+        "  <OriginalId>0x%016lx</OriginalId>\n"
+        "</ContentMeta>\n",
+        (unsigned long)application_id);
+    if (n < 0) return 0;
+    pos += (size_t)n;
+    return pos;
+}
+
+static void update_nsp_path(const UpdateEntry *entry, const char *game_name, char *out, size_t out_size) {
+    char safe[72] = "";
+    if (game_name) safe_folder_name(game_name, safe, sizeof(safe));
+    if (safe[0])
+        snprintf(out, out_size, UPDATE_FILES_PATH "/%s [%016lX][v%u].nsp",
+            safe, entry->key.id, entry->key.version);
+    else
+        snprintf(out, out_size, UPDATE_FILES_PATH "/[%016lX][v%u].nsp",
+            entry->key.id, entry->key.version);
+}
+
+Result content_save_update_nsp(u64 application_id, const UpdateEntry *entry, const char *game_name,
+                               char *out_path, size_t out_path_size) {
+    if (out_path && out_path_size) out_path[0] = '\0';
+    Storage *s = get_storage(entry->storage);
+    if (!s) return RC_NOT_FOUND;
+
+    char nsp_path[256];
+    update_nsp_path(entry, game_name, nsp_path, sizeof(nsp_path));
+    if (out_path && out_path_size) snprintf(out_path, out_path_size, "%s", nsp_path);
+
+    struct stat st;
+    if (stat(nsp_path, &st) == 0 && st.st_size > 0) return CONTENT_RC_ALREADY_SAVED;
+
+    NcmContentInfo all_infos[MAX_CONTENT_INFOS];
+    s32 all_count = 0;
+    Result rc = ncmContentMetaDatabaseListContentInfo(&s->db, &all_count, all_infos, MAX_CONTENT_INFOS, &entry->key, 0);
+    if (R_FAILED(rc)) return rc;
+
+    NcmContentInfo infos[MAX_CONTENT_INFOS];
+    s64 sizes[MAX_CONTENT_INFOS];
+    char names[MAX_CONTENT_INFOS + 1][48];
+    s32 nca_count = 0;
+    s32 meta_idx = -1;
+    u64 total_nca_bytes = 0;
+
+    for (s32 i = 0; i < all_count && nca_count < MAX_CONTENT_INFOS; i++) {
+        if (all_infos[i].content_type == NcmContentType_DeltaFragment) continue;
+        s64 sz = 0;
+        rc = ncmContentStorageGetSizeFromContentId(&s->cs, &sz, &all_infos[i].content_id);
+        if (R_FAILED(rc)) return rc;
+        if (sz <= 0) return RC_IO;
+
+        char base[64];
+        nca_name(&all_infos[i].content_id, base, sizeof(base));
+        bool is_meta = all_infos[i].content_type == NcmContentType_Meta;
+        if (is_meta) meta_idx = nca_count;
+        snprintf(names[nca_count], sizeof(names[nca_count]), "%.32s%s", base, is_meta ? ".cnmt.nca" : ".nca");
+        infos[nca_count] = all_infos[i];
+        sizes[nca_count] = sz;
+        total_nca_bytes += (u64)sz;
+        nca_count++;
+    }
+    if (meta_idx < 0 || nca_count == 0) return RC_NOT_FOUND;
+
+    // Append <meta_id>.cnmt.xml as the last entry in the PFS0 container.
+    char meta_base[64];
+    nca_name(&infos[meta_idx].content_id, meta_base, sizeof(meta_base));
+    snprintf(names[nca_count], sizeof(names[nca_count]), "%.32s.cnmt.xml", meta_base);
+
+    const s32 total_files = nca_count + 1;
+    const size_t xml_size = build_cnmt_xml(NULL, 0, application_id, entry, infos, sizes, NULL, nca_count);
+    if (xml_size == 0 || xml_size > 256 * 1024) return RC_IO;
+
+    // Build PFS0 header, entry table, and 0x20-aligned string table.
+    size_t raw_strtab = 0;
+    for (s32 i = 0; i < total_files; i++) raw_strtab += strlen(names[i]) + 1;
+    const size_t strtab_size = (raw_strtab + 0x1Fu) & ~(size_t)0x1Fu;
+    const size_t pfs0_header_size = sizeof(Pfs0Header) + (size_t)total_files * sizeof(Pfs0Entry) + strtab_size;
+    const u64 total_nsp_size = (u64)pfs0_header_size + total_nca_bytes + (u64)xml_size;
+
+    u64 sd_free = 0;
+    if (R_SUCCEEDED(content_sd_free_space(&sd_free)) && sd_free < total_nsp_size + (16ULL << 20))
+        return CONTENT_RC_NO_SPACE;
+
+    u8 *pfs0_hdr = calloc(1, pfs0_header_size);
+    char *xml_buf = malloc(xml_size + 1);
+    u8 *buf = malloc(NCA_READ_BUFFER_SIZE);
+    u8 (*hashes)[SHA256_HASH_SIZE] = calloc((size_t)nca_count, SHA256_HASH_SIZE);
+    if (!pfs0_hdr || !xml_buf || !buf || !hashes) {
+        free(pfs0_hdr); free(xml_buf); free(buf); free(hashes);
+        return RC_NO_MEM;
+    }
+
+    Pfs0Header hdr = {
+        .magic = 0x30534650u, // "PFS0"
+        .file_count = (u32)total_files,
+        .strtab_size = (u32)strtab_size,
+        .reserved = 0,
+    };
+    memcpy(pfs0_hdr, &hdr, sizeof(hdr));
+
+    Pfs0Entry *entries = (Pfs0Entry *)(pfs0_hdr + sizeof(Pfs0Header));
+    char *strtab = (char *)(pfs0_hdr + sizeof(Pfs0Header) + (size_t)total_files * sizeof(Pfs0Entry));
+    u64 data_off = 0;
+    u32 name_off = 0;
+    for (s32 i = 0; i < total_files; i++) {
+        u64 fsz = (i < nca_count) ? (u64)sizes[i] : (u64)xml_size;
+        entries[i].data_offset = data_off;
+        entries[i].file_size = fsz;
+        entries[i].name_offset = name_off;
+        entries[i].reserved = 0;
+        size_t nlen = strlen(names[i]) + 1;
+        memcpy(strtab + name_off, names[i], nlen);
+        data_off += fsz;
+        name_off += (u32)nlen;
+    }
+
+    ensure_dirs(UPDATE_FILES_PATH);
+    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+    if (!sd) {
+        free(pfs0_hdr); free(xml_buf); free(buf); free(hashes);
+        return RC_NOT_FOUND;
+    }
+
+    char fs_path[FS_MAX_PATH], fs_part[FS_MAX_PATH];
+    snprintf(fs_path, sizeof(fs_path), "%s", !strncmp(nsp_path, "sdmc:", 5) ? nsp_path + 5 : nsp_path);
+    snprintf(fs_part, sizeof(fs_part), "%.760s.part", fs_path);
+
+    fsFsDeleteFile(sd, fs_part);
+    rc = fsFsCreateFile(sd, fs_part, (s64)total_nsp_size,
+        total_nsp_size >= 0xFFFFFFFFULL ? FsCreateOption_BigFile : 0);
+
+    FsFile f;
+    bool file_open = false;
+    if (R_SUCCEEDED(rc)) {
+        rc = fsFsOpenFile(sd, fs_part, FsOpenMode_Write, &f);
+        file_open = R_SUCCEEDED(rc);
+    }
+
+    s64 write_off = 0;
+    if (R_SUCCEEDED(rc)) {
+        rc = sd_write_retry(&f, write_off, pfs0_hdr, pfs0_header_size);
+        write_off += (s64)pfs0_header_size;
+    }
+
+    u64 done = 0;
+    for (s32 i = 0; i < nca_count && R_SUCCEEDED(rc); i++) {
+        Sha256Context sha;
+        sha256ContextCreate(&sha);
+        for (s64 off = 0; off < sizes[i] && R_SUCCEEDED(rc); ) {
+            size_t chunk = NCA_READ_BUFFER_SIZE;
+            if (off + (s64)chunk > sizes[i]) chunk = (size_t)(sizes[i] - off);
+            rc = ncmContentStorageReadContentIdFile(&s->cs, buf, chunk, &infos[i].content_id, off);
+            if (R_SUCCEEDED(rc)) {
+                sha256ContextUpdate(&sha, buf, chunk);
+                rc = sd_write_retry(&f, write_off, buf, chunk);
+            }
+            off += (s64)chunk;
+            write_off += (s64)chunk;
+            done += chunk;
+            ui_progress(SAVE_UPDATE_STEP_LABEL, done, total_nca_bytes);
+        }
+        if (R_SUCCEEDED(rc)) sha256ContextGetHash(&sha, hashes[i]);
+    }
+
+    if (R_SUCCEEDED(rc)) {
+        size_t actual_xml = build_cnmt_xml(xml_buf, xml_size + 1, application_id, entry,
+                                           infos, sizes, hashes, nca_count);
+        if (actual_xml != xml_size) rc = RC_IO;
+        else rc = sd_write_retry(&f, write_off, xml_buf, xml_size);
+    }
+
+    if (file_open) {
+        if (R_SUCCEEDED(rc)) rc = fsFileFlush(&f);
+        fsFileClose(&f);
+    }
+    if (R_SUCCEEDED(rc)) {
+        fsFsDeleteFile(sd, fs_path);
+        rc = fsFsRenameFile(sd, fs_part, fs_path);
+    }
+    if (R_FAILED(rc)) fsFsDeleteFile(sd, fs_part);
+
+    free(pfs0_hdr);
+    free(xml_buf);
+    free(buf);
+    free(hashes);
+    return rc;
+}
