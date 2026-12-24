@@ -615,6 +615,84 @@ static u64 do_install(AppEntry *app, UpdateKind kind) {
     return R_SUCCEEDED(rc) && kind == UPDATE_KIND_GAME ? res.entry.key.id : 0;
 }
 
+// Saves the game's installed update as a single .nsp file in UPDATE_FILES_PATH/ without
+// removing it from the console, so "Install update from SD card" (or PC tools) can use it later.
+static void do_save_update_nsp(AppEntry *app) {
+    if (!app->has_update) {
+        explain(app->name, "Save update to SD card (.nsp)",
+            "No update is installed for this game, so there's nothing to save.\n\n"
+            "To install an update from your SD card, choose \"Install update from SD card\".");
+        return;
+    }
+
+    static UpdateList updates;
+    content_list_updates(app->application_id, &updates);
+    if (updates.count == 0) {
+        explain(app->name, "Save update to SD card (.nsp)",
+            "No installed update could be found in storage for this game.");
+        return;
+    }
+
+    int idx = pick_update(app->name, "Which update should be saved as .nsp?", &updates);
+    if (idx < 0) return;
+    UpdateEntry *entry = &updates.entries[idx];
+
+    u64 size = 0, free_space = 0;
+    content_update_size(entry, &size);
+    char ver[32], size_text[32], free_text[32];
+    format_version(entry, ver, sizeof(ver));
+    ui_format_size(size, size_text, sizeof(size_text));
+
+    if (R_SUCCEEDED(content_sd_free_space(&free_space)) && free_space < size + 16 * 1024 * 1024) {
+        ui_format_size(free_space, free_text, sizeof(free_text));
+        explain(app->name, "Not enough free space",
+            "There isn't enough free space on your SD card to save the update.\n"
+            "It needs %s, but only %s is free.\n\n"
+            "Free up space on the SD card, then try again.", size_text, free_text);
+        return;
+    }
+
+    ui_screen(app->name);
+    heading("Save update as .nsp?");
+    ui_printf("Update %s " COLOR_MUTED "(%s)" COLOR_RESET " is saved as an .nsp file in\n", ver, size_text);
+    ui_text(UPDATE_FILES_PATH "/. The update stays installed on the console.");
+    ui_printf("\n");
+    ui_text("You can copy it to your PC or reinstall it later with \"Install update from SD card\".");
+    if (!ui_confirm("Save .nsp", "Cancel")) return;
+
+    ui_screen(app->name);
+    heading("Saving the update (.nsp)");
+    ui_footer(COLOR_MUTED "Please don't close VersionForge or turn off the console.", NULL);
+    ui_step_start(SAVE_UPDATE_STEP_LABEL);
+
+    char saved_path[256];
+    Result rc = content_save_update_nsp(app->application_id, entry,
+        has_name(app) ? app->name : NULL, saved_path, sizeof(saved_path));
+    ui_step_done(SAVE_UPDATE_STEP_LABEL, R_SUCCEEDED(rc) || rc == CONTENT_RC_ALREADY_SAVED);
+
+    update_files_scan();
+    app_entry_refresh(app);
+
+    const char *shown_path = !strncmp(saved_path, "sdmc:", 5) ? saved_path + 5 : saved_path;
+    ui_printf("\n");
+    if (rc == CONTENT_RC_ALREADY_SAVED) {
+        ui_text("This update .nsp is already on your SD card:");
+        ui_printf("%s\n", shown_path);
+    } else if (rc == CONTENT_RC_NO_SPACE) {
+        ui_error("There isn't enough free space on your SD card.");
+        ui_text("Free up space on the SD card, then try again.");
+    } else if (R_FAILED(rc)) {
+        ui_error("The update .nsp couldn't be saved.");
+        ui_text("Nothing on the console was changed, so you can try again.");
+        ui_error_code(rc);
+    } else {
+        ui_success("Done! Update saved as .nsp:");
+        ui_printf("%s\n", shown_path);
+        ui_note("Includes .cnmt.xml with SHA-256 hashes for VersionForge and PC tools.");
+    }
+    ui_wait_ok();
+}
+
 // Copies the game's installed DLC to DLC_FILES_PATH, where "Install DLC from SD card" finds it.
 static void do_save_dlc(AppEntry *app) {
     static UpdateList dlc;
@@ -953,14 +1031,15 @@ static void game_info(void *ctx) {
 }
 
 enum {
-    ACT_DOWNGRADE, ACT_RESTORE, ACT_INSTALL, ACT_INSTALL_DLC, ACT_SAVE_DLC, ACT_INSTALL_GAME,
-    ACT_FIX, ACT_HIDE_NOTICE, ACT_DETAILS, ACT_COUNT
+    ACT_DOWNGRADE, ACT_RESTORE, ACT_INSTALL, ACT_SAVE_UPDATE, ACT_INSTALL_DLC, ACT_SAVE_DLC,
+    ACT_INSTALL_GAME, ACT_FIX, ACT_HIDE_NOTICE, ACT_DETAILS, ACT_COUNT
 };
 
 static const char *const action_names[ACT_COUNT] = {
     "Downgrade / remove update",
     "Restore saved update",
     "Install update from SD card",
+    "Save update to SD card (.nsp)",
     "Install DLC from SD card",
     "Save DLC to SD card",
     "Install this game from SD card",
@@ -980,6 +1059,7 @@ static void show_game(AppEntry *app) {
             [ACT_DOWNGRADE]    = app->has_update,
             [ACT_RESTORE]      = app->backup_count > 0 && !app->has_update && app->content_found,
             [ACT_INSTALL]      = app->update_file_count > 0 && app->content_found,
+            [ACT_SAVE_UPDATE]  = app->has_update,
             [ACT_INSTALL_DLC]  = app->dlc_file_count > 0 && app->content_found,
             [ACT_SAVE_DLC]     = app->dlc_installed > 0,
             [ACT_INSTALL_GAME] = app->game_file_count > 0 && !app->base_installed,
@@ -1009,6 +1089,7 @@ static void show_game(AppEntry *app) {
             case ACT_DOWNGRADE: do_downgrade(app); break;
             case ACT_RESTORE: do_restore(app); break;
             case ACT_INSTALL: do_install(app, UPDATE_KIND_UPDATE); break;
+            case ACT_SAVE_UPDATE: do_save_update_nsp(app); break;
             case ACT_INSTALL_DLC: do_install(app, UPDATE_KIND_DLC); break;
             case ACT_SAVE_DLC: do_save_dlc(app); break;
             case ACT_INSTALL_GAME: do_install(app, UPDATE_KIND_GAME); break;
