@@ -369,7 +369,6 @@ static void do_downgrade(AppEntry *app) {
 }
 
 static void do_restore(AppEntry *app) {
-    if (refuse_not_installed(app, "Restore saved update")) return;
     if (app->has_update) {
         explain(app->name, "Restore saved update",
             "An update (%s) is installed now, so a saved one can't go on top of it.\n\n"
@@ -405,6 +404,11 @@ static void do_restore(AppEntry *app) {
     heading(title);
     ui_text("The saved update is reinstalled from your SD card.");
     ui_text("The copy on your SD card is kept, so you can downgrade again later.");
+    if (!app->content_found) {
+        ui_printf("\n");
+        ui_note("Game isn't inserted right now: the update will be restored to the SD card");
+        ui_note("and used as soon as you insert the game card.");
+    }
     if (!ui_confirm("Restore", "Cancel")) return;
 
     ui_screen(app->name);
@@ -440,8 +444,8 @@ static u64 do_install(AppEntry *app, UpdateKind kind) {
     u64 application_id = app ? app->application_id : 0;
     static char text[96];
 
-    if (app && kind != UPDATE_KIND_GAME &&
-        refuse_not_installed(app, kind == UPDATE_KIND_DLC ? "Install DLC from SD card" : "Install update from SD card"))
+    if (app && kind == UPDATE_KIND_DLC &&
+        refuse_not_installed(app, "Install DLC from SD card"))
         return 0;
     if (app && kind == UPDATE_KIND_GAME && app->base_installed) {
         NcmContentMetaKey key;
@@ -490,6 +494,10 @@ static u64 do_install(AppEntry *app, UpdateKind kind) {
         ui_printf("\n");
         ui_printf("Update %s is installed now. If this one is newer, it replaces it.\n",
             app->display_version[0] ? app->display_version : "");
+    } else if (app && kind == UPDATE_KIND_UPDATE && !app->content_found) {
+        ui_printf("\n");
+        ui_note("Game isn't inserted right now: the update installs to your SD card");
+        ui_note("and will be ready as soon as you insert the game card.");
     }
     ui_printf("\n");
     ui_warn("Only install games and DLC you own. Don't use VersionForge for piracy.");
@@ -978,8 +986,8 @@ static void show_game(AppEntry *app) {
     while (appletMainLoop()) {
         bool ready[ACT_COUNT] = {
             [ACT_DOWNGRADE]    = app->has_update,
-            [ACT_RESTORE]      = app->backup_count > 0 && !app->has_update && app->content_found,
-            [ACT_INSTALL]      = app->update_file_count > 0 && app->content_found,
+            [ACT_RESTORE]      = app->backup_count > 0 && !app->has_update,
+            [ACT_INSTALL]      = app->update_file_count > 0,
             [ACT_INSTALL_DLC]  = app->dlc_file_count > 0 && app->content_found,
             [ACT_SAVE_DLC]     = app->dlc_installed > 0,
             [ACT_INSTALL_GAME] = app->game_file_count > 0 && !app->base_installed,

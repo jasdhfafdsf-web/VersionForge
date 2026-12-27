@@ -312,6 +312,17 @@ static void add_past_games(AppList *out, NsApplicationControlData *ctrl, NacpStr
         }
         closedir(d);
     }
+
+    // Also include games that have an update .nsp/folder waiting in updates/, so updates for a
+    // game card can be installed while another game card is running kaiHEN (even before the card
+    // has ever been inserted).
+    const UpdateSource *sources[MAX_UPDATE_SOURCES];
+    int src_count = update_files_all(sources, MAX_UPDATE_SOURCES);
+    for (int i = 0; i < src_count; i++) {
+        u64 tid = sources[i]->title_id;
+        if (tid >= FIRST_GAME_ID && (tid & 0x1FFFULL) == 0x800ULL)
+            add_past_game(out, tid & ~0x1FFFULL, ctrl, nacp);
+    }
 }
 
 Result app_list_get(AppList *out) {
