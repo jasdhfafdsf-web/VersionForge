@@ -37,6 +37,7 @@ static inline bool dlc_belongs_to(u64 dlc_id, u64 application_id) {
 #define BACKUP_STEP_LABEL  "Saving the update to your SD card"
 #define RESTORE_STEP_LABEL "Reinstalling the update"
 #define INSTALL_STEP_LABEL "Installing from your SD card"
+#define SAVE_UPDATE_STEP_LABEL "Saving the update (.nsp) to your SD card"
 #define SAVE_DLC_STEP_LABEL "Saving the DLC to your SD card"
 
 // Returned by content_restore_update when the target storage is too full.
@@ -102,6 +103,12 @@ Result content_list_backups(u64 application_id, UpdateList *out);
 // With application_id 0 it installs any game, and adds it to the console.
 // skip_ticket: leave the ticket out, for when the console already has the license.
 Result content_install_update(u64 application_id, const UpdateSource *src, bool skip_ticket, InstallResult *res);
+
+// Saves an installed update as a single .nsp (PFS0) file in UPDATE_FILES_PATH/ without
+// removing it from the console. Includes a .cnmt.xml with SHA-256 hashes for full compatibility
+// with VersionForge and PC tools (including ShareBridge). Writes out_path when non-NULL.
+Result content_save_update_nsp(u64 application_id, const UpdateEntry *entry, const char *game_name,
+                               char *out_path, size_t out_path_size);
 
 // The game's DLC installed on the console (system memory and SD card).
 Result content_list_dlc(u64 application_id, UpdateList *out);
